@@ -81,7 +81,7 @@ testpaths = ["tests"]
 addopts = "--strict-config --strict-markers"
 
 [tool.uv]
-constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.2.1", "certifi>=2026.10.19"]
+constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.3.0", "certifi>=2026.10.19"]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
