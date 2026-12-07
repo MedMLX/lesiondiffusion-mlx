@@ -275,6 +275,9 @@ def _arguments(
             None,
         ),
         ({"sampler": "dpmpp_2m", "inference_mode": "source"}, None),
+        ({"preset": "unknown"}, None),
+        ({"preset": 123}, None),
+        ({"preset": "fast", "inference_mode": "source"}, None),
         (
             {"sampler": "dpmpp_2m", "inference_mode": "conditioned", "diffusion_steps": 1000},
             None,
@@ -298,6 +301,9 @@ def _arguments(
         "source-slab-vq",
         "scaled-decoder-slab-vq",
         "source-sampler",
+        "preset-choice",
+        "preset-type",
+        "source-preset-fast",
         "dpm-training-schedule-limit",
         "output-conflict",
         "dangling-output",
@@ -842,3 +848,188 @@ def test_scaled_decoder_restores_cache_limit_after_native_failure(
         assert mx.set_cache_limit(preset) == preset
     finally:
         mx.set_cache_limit(previous)
+
+
+def test_preset_option_resolution_and_cli_exposure(
+    scan: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default and fast presets select expected samplers/steps and expose --preset on CLI."""
+    import argparse
+
+    from medmlx_core import cli as core_cli
+
+    default_opts = medmlx.LesionDiffusionOptions(
+        organ="liver",
+        lesion_type="tumor",
+        bbox_size_mm=BBOX_MM,
+        placement="inside_parenchyma",
+        inference_mode="conditioned",
+    )
+    assert default_opts.preset == "default"
+    assert default_opts.sampler == "ddim"
+    assert default_opts.diffusion_steps == medmlx.DEFAULT_DIFFUSION_STEPS
+    assert default_opts.lmnet_diffusion_steps is None
+    assert default_opts.linet_diffusion_steps is None
+
+    fast_opts = medmlx.LesionDiffusionOptions(
+        organ="liver",
+        lesion_type="tumor",
+        bbox_size_mm=BBOX_MM,
+        placement="inside_parenchyma",
+        inference_mode="conditioned",
+        preset="fast",
+    )
+    assert fast_opts.preset == "fast"
+    assert fast_opts.sampler == "dpmpp_2m"
+    assert fast_opts.diffusion_steps == 10
+    assert fast_opts.lmnet_diffusion_steps == 10
+    assert fast_opts.linet_diffusion_steps == 10
+
+    override_opts = medmlx.LesionDiffusionOptions(
+        organ="liver",
+        lesion_type="tumor",
+        bbox_size_mm=BBOX_MM,
+        placement="inside_parenchyma",
+        inference_mode="conditioned",
+        preset="fast",
+        sampler="ddim",
+        lmnet_diffusion_steps=12,
+        linet_diffusion_steps=6,
+    )
+    assert override_opts.sampler == "ddim"
+    assert override_opts.lmnet_diffusion_steps == 12
+    assert override_opts.linet_diffusion_steps == 6
+
+    with pytest.raises(InvalidInputError, match="preset='fast'"):
+        medmlx.LesionDiffusionOptions(
+            organ="liver",
+            lesion_type="tumor",
+            bbox_size_mm=BBOX_MM,
+            placement="inside_parenchyma",
+            inference_mode="source",
+            preset="fast",
+        )
+
+    captured: list[medmlx.LesionDiffusionOptions] = []
+
+    def stop_after_parse(
+        prepared: object,
+        options: medmlx.LesionDiffusionOptions,
+        **kwargs: object,
+    ) -> medmlx.RunResult:
+        captured.append(options)
+        raise RuntimeError("stop-before-execution")
+
+    monkeypatch.setattr(medmlx, "_generate", stop_after_parse)
+    lesion_path = tmp_path / "lesion.nii.gz"
+    lesion_path.write_bytes(b"placeholder")
+    with pytest.raises(RuntimeError, match="stop-before-execution"):
+        run(
+            image_path=scan[0],
+            organ_mask_path=scan[1],
+            lesion_mask_path=lesion_path,
+            output_dir=tmp_path / "out",
+            organ="liver",
+            lesion_type="tumor",
+            placement="inside_parenchyma",
+            preset="fast",
+        )
+    assert captured[-1].sampler == "dpmpp_2m"
+    assert captured[-1].linet_diffusion_steps == 5
+
+    with pytest.raises(RuntimeError, match="stop-before-execution"):
+        run(
+            image_path=scan[0],
+            organ_mask_path=scan[1],
+            lesion_mask_path=lesion_path,
+            output_dir=tmp_path / "out",
+            organ="liver",
+            lesion_type="tumor",
+            placement="inside_parenchyma",
+            preset="fast",
+            diffusion_steps=20,
+        )
+    assert captured[-1].sampler == "dpmpp_2m"
+    assert captured[-1].diffusion_steps == 20
+    assert captured[-1].linet_diffusion_steps is None
+
+    parser = argparse.ArgumentParser(prog="lesiondiffusion")
+    core_cli.add_options(parser, run)
+    parsed = parser.parse_args(
+        [
+            "--image-path",
+            "ct.nii.gz",
+            "--organ-mask-path",
+            "organ.nii.gz",
+            "--output-dir",
+            "out",
+            "--organ",
+            "liver",
+            "--lesion-type",
+            "tumor",
+            "--placement",
+            "inside_parenchyma",
+            "--preset",
+            "fast",
+        ]
+    )
+    assert parsed.preset == "fast"
+    assert not hasattr(parsed, "sampler")
+    assert not hasattr(parsed, "diffusion_steps")
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "--image-path",
+                "ct.nii.gz",
+                "--organ-mask-path",
+                "organ.nii.gz",
+                "--output-dir",
+                "out",
+                "--organ",
+                "liver",
+                "--lesion-type",
+                "tumor",
+                "--placement",
+                "inside_parenchyma",
+                "--preset",
+                "invalid",
+            ]
+        )
+
+
+@pytest.mark.parametrize("with_mask", [False, True])
+def test_run_preset_fast_executes_dpmpp_with_stage_steps(
+    with_mask: bool,
+    scan: tuple[Path, Path],
+    conditioned_weights: Path,
+    tiny_networks: None,
+    tmp_path: Path,
+) -> None:
+    """Running preset='fast' selects dpmpp_2m and 10 (or 5 with mask) steps in details."""
+    arguments = _arguments(
+        scan,
+        tmp_path / f"fast-{with_mask}",
+        conditioned_weights,
+        inference_mode="conditioned",
+        preset="fast",
+    )
+    arguments.pop("diffusion_steps")
+    if with_mask:
+        _, _, lesion = cases.real_scan_data()
+        lesion_path = tmp_path / "lesion.nii.gz"
+        nib.save(nib.Nifti1Image(lesion, nib.load(scan[0]).affine), lesion_path)
+        arguments["bbox_size_mm"] = None
+        result = run(**arguments, lesion_mask_path=lesion_path)
+    else:
+        result = run(**arguments)
+    details = result["details"]
+    assert details["preset"] == "fast"
+    assert details["sampler"] == "dpmpp_2m"
+    assert details["linet_diffusion_steps"] == (5 if with_mask else 10)
+    runtime = details["generation_spec"]["native_runtime"]
+    assert runtime["linet_stage"]["diffusion_steps_actual"] == (5 if with_mask else 10)
+    if with_mask:
+        assert runtime["lmnet_stage"]["status"] == "skipped"
+    else:
+        assert details["lmnet_diffusion_steps"] == 10
+        assert runtime["lmnet_stage"]["diffusion_steps_actual"] == 10

@@ -217,6 +217,7 @@ class RunDetails(TypedDict):
     organ: str
     lesion_type: str
     seed: int
+    preset: str
     diffusion_steps: int
     lmnet_diffusion_steps: int
     linet_diffusion_steps: int
@@ -262,7 +263,9 @@ class LesionDiffusionOptions:
     ``output_region`` is ``"full"``, ``"box"`` or ``"lesion"``; see ``run``.
     Each optional stage step count overrides ``diffusion_steps`` for that stage.
     ``sampler="ddim"`` retains upstream sampling; ``"dpmpp_2m"`` selects the
-    deterministic alternative in conditioned mode.
+    deterministic alternative in conditioned mode. ``preset="default"`` retains
+    ``sampler="ddim"`` and ``diffusion_steps=200``; ``preset="fast"`` selects
+    ``sampler="dpmpp_2m"`` and 10 stage steps (unless overridden) in conditioned mode.
 
     Raises:
         InvalidInputError: From construction, for any value outside these contracts.
@@ -280,20 +283,40 @@ class LesionDiffusionOptions:
     adjacent_relationship: str = "no close relationship with surrounding organs"
     specific_features: str = ""
     bbox_center_voxel: tuple[int, int, int] | None = None
-    diffusion_steps: int = DEFAULT_DIFFUSION_STEPS
+    diffusion_steps: int | None = None
     seed: int = DEFAULT_SEED
     inference_mode: str = DEFAULT_INFERENCE_MODE
     output_region: str = DEFAULT_OUTPUT_REGION
     lmnet_diffusion_steps: int | None = None
     linet_diffusion_steps: int | None = None
-    sampler: str = "ddim"
+    sampler: str | None = None
     decoder_mode: str = "reference"
     vq_mode: str = "whole"
+    preset: Literal["default", "fast"] = "default"
 
     def __post_init__(self) -> None:
         """Validate inference, geometry, and lesion-generation options."""
+        if self.preset not in {"default", "fast"}:
+            raise InvalidInputError("LesionDiffusion preset must be default or fast")
         if self.inference_mode not in {"conditioned", "source"}:
             raise InvalidInputError("LesionDiffusion inference_mode must be conditioned or source")
+        if self.inference_mode == "source" and self.preset != "default":
+            raise InvalidInputError(
+                "LesionDiffusion preset='fast' is not supported with inference_mode='source'"
+            )
+        if self.sampler is None:
+            object.__setattr__(
+                self, "sampler", "dpmpp_2m" if self.preset == "fast" else "ddim"
+            )
+        if self.diffusion_steps is None:
+            if self.preset == "fast":
+                object.__setattr__(self, "diffusion_steps", 10)
+                if self.lmnet_diffusion_steps is None:
+                    object.__setattr__(self, "lmnet_diffusion_steps", 10)
+                if self.linet_diffusion_steps is None:
+                    object.__setattr__(self, "linet_diffusion_steps", 10)
+            else:
+                object.__setattr__(self, "diffusion_steps", DEFAULT_DIFFUSION_STEPS)
         if self.output_region not in {"full", "box", "lesion"}:
             raise InvalidInputError("LesionDiffusion output_region must be full, box or lesion")
         if self.sampler not in {"ddim", "dpmpp_2m"}:
@@ -466,12 +489,13 @@ def run(
     adjacent_relationship: str = "no close relationship with surrounding organs",
     specific_features: str = "",
     bbox_center_voxel: Sequence[int] | None = None,
-    diffusion_steps: int = DEFAULT_DIFFUSION_STEPS,
+    diffusion_steps: int | None = None,
     lmnet_diffusion_steps: int | None = None,
     linet_diffusion_steps: int | None = None,
-    sampler: str = "ddim",
+    sampler: str | None = None,
     decoder_mode: str = "reference",
     vq_mode: str = "whole",
+    preset: Literal["default", "fast"] = "default",
     seed: int = DEFAULT_SEED,
     inference_mode: str = DEFAULT_INFERENCE_MODE,
     output_region: str = DEFAULT_OUTPUT_REGION,
@@ -529,6 +553,7 @@ def run(
         bbox_center_voxel: Optional (I, J, K) box center on the standardized grid;
             rejected with ``lesion_mask_path``.
         diffusion_steps: Shared step count, used when a stage override is omitted.
+            Defaults to 200 under ``preset="default"`` (or 10 under ``preset="fast"``).
             DDIM requires a valid upstream uniform schedule (see
             ``lesion_diffusion_timesteps``); DPM-Solver++ uses exactly this many
             denoiser calls per sampling attempt, from 1 to 999. Mask QC can
@@ -541,7 +566,8 @@ def run(
         sampler: ``"ddim"`` keeps upstream's stochastic sampler with eta=1.
             ``"dpmpp_2m"`` selects deterministic DPM-Solver++ 2M for both stages
             in conditioned mode. It changes the timestep schedule and trajectory;
-            source mode accepts only DDIM.
+            source mode accepts only DDIM. Defaults to ``"ddim"`` under
+            ``preset="default"`` and ``"dpmpp_2m"`` under ``preset="fast"``.
         decoder_mode: ``"reference"`` retains FP32 conditioned decoding and source
             mode's FP16 decoding. ``"scaled_fp16"`` uses half weights and scaled
             half residual activations with FP32 codebook selection; it requires
@@ -554,6 +580,11 @@ def run(
             whole-grid GroupNorm and slab-wise convolutions. It requires conditioned
             inference and the reference decoder. It uses temporary disk space
             (selected by ``TMPDIR``) and caps the free MLX cache at 1 GiB while running.
+        preset: ``"default"`` keeps ``sampler="ddim"`` and ``diffusion_steps=200``.
+            ``"fast"`` selects ``sampler="dpmpp_2m"``, ``lmnet_diffusion_steps=10``,
+            and ``linet_diffusion_steps=10`` (or ``5`` when ``lesion_mask_path`` is
+            supplied) unless explicitly overridden; rejected when
+            ``inference_mode="source"``.
         seed: Seeds box placement and native MLX sampling. MLX's RNG differs from
             Torch's, so a seed repeats within MLX only.
         inference_mode: ``"conditioned"`` uses native MLX FP16 convolution and the
@@ -612,6 +643,7 @@ def run(
         sampler=sampler,
         decoder_mode=decoder_mode,
         vq_mode=vq_mode,
+        preset=preset,
         seed=seed,
         inference_mode=inference_mode,
         output_region=output_region,
@@ -658,11 +690,12 @@ class LesionDiffusionModel:
         surface: str = "ill-defined margin",
         adjacent_relationship: str = "no close relationship with surrounding organs",
         specific_features: str = "",
-        diffusion_steps: int = DEFAULT_DIFFUSION_STEPS,
+        diffusion_steps: int | None = None,
         linet_diffusion_steps: int | None = None,
-        sampler: str = "ddim",
+        sampler: str | None = None,
         decoder_mode: str = "reference",
         vq_mode: str = "whole",
+        preset: Literal["default", "fast"] = "default",
         seed: int = DEFAULT_SEED,
         inference_mode: str = DEFAULT_INFERENCE_MODE,
         output_region: str = DEFAULT_OUTPUT_REGION,
@@ -700,6 +733,7 @@ class LesionDiffusionModel:
             sampler=sampler,
             decoder_mode=decoder_mode,
             vq_mode=vq_mode,
+            preset=preset,
             seed=seed,
             inference_mode=inference_mode,
             output_region=output_region,
@@ -749,8 +783,9 @@ def draw_lesion_masks(
     surface: str = "ill-defined margin",
     adjacent_relationship: str = "no close relationship with surrounding organs",
     specific_features: str = "",
-    diffusion_steps: int = DEFAULT_DIFFUSION_STEPS,
-    sampler: str = "ddim",
+    diffusion_steps: int | None = None,
+    sampler: str | None = None,
+    preset: Literal["default", "fast"] = "default",
     inference_mode: str = DEFAULT_INFERENCE_MODE,
 ) -> list[BoolArray]:
     """Draw LMNet lesion masks for several seeds in one box, without inpainting.
@@ -807,6 +842,7 @@ def draw_lesion_masks(
             bbox_center_voxel=bbox_center_voxel,
             diffusion_steps=diffusion_steps,
             sampler=sampler,
+            preset=preset,
             seed=seed,
             inference_mode=inference_mode,
         )
@@ -1070,6 +1106,13 @@ def _execute_run(
     return spec, stages
 
 
+def _resolved_steps(options: LesionDiffusionOptions) -> tuple[int, str]:
+    """Return concrete default diffusion steps and sampler after option resolution."""
+    if options.diffusion_steps is None or options.sampler is None:
+        raise InvalidInputError("LesionDiffusion options must be resolved before execution")
+    return options.diffusion_steps, options.sampler
+
+
 def _run_result(
     options: LesionDiffusionOptions,
     geometry: _Geometry,
@@ -1081,6 +1124,7 @@ def _run_result(
     started: float,
 ) -> RunResult:
     """Build the output paths and generation metadata for a completed run."""
+    default_steps, sampler_name = _resolved_steps(options)
     grid = [int(value) for value in geometry.output_reference.shape]
     details: RunDetails = {
         "model_id": MODEL_ID,
@@ -1088,18 +1132,19 @@ def _run_result(
         "organ": options.organ,
         "lesion_type": options.lesion_type,
         "seed": options.seed,
-        "diffusion_steps": options.diffusion_steps,
+        "preset": options.preset,
+        "diffusion_steps": default_steps,
         "lmnet_diffusion_steps": (
-            options.diffusion_steps
+            default_steps
             if options.lmnet_diffusion_steps is None
             else options.lmnet_diffusion_steps
         ),
         "linet_diffusion_steps": (
-            options.diffusion_steps
+            default_steps
             if options.linet_diffusion_steps is None
             else options.linet_diffusion_steps
         ),
-        "sampler": options.sampler,
+        "sampler": sampler_name,
         "decoder_mode": options.decoder_mode,
         "vq_mode": options.vq_mode,
         "generation_spec": spec,
@@ -1280,12 +1325,12 @@ def run_native_pipeline(
         "model_organ_label": organ_id,
         "sampling": (
             "source_uniform_ddim_eta_1"
-            if options.sampler == "ddim"
+            if _resolved_steps(options)[1] == "ddim"
             else "dpmpp_2m_linspace_deterministic"
         ),
         "synchronization": (
             "mx.eval_each_ddim_step_and_export"
-            if options.sampler == "ddim"
+            if _resolved_steps(options)[1] == "ddim"
             else "mx.eval_each_solver_step_and_export"
         ),
         "seed_contract": (
@@ -1385,12 +1430,13 @@ def _lmnet_sampler(
         np.stack((anatomy[crop].astype(np.float64) / 104.0, organ[crop], bbox[crop]))[None],
         dtype=mx.float32,
     )
+    default_steps, sampler_name = _resolved_steps(options)
     diffusion_steps = (
-        options.diffusion_steps
+        default_steps
         if options.lmnet_diffusion_steps is None
         else options.lmnet_diffusion_steps
     )
-    sampler_class = DdimSampler if options.sampler == "ddim" else Dpmpp2mSampler
+    sampler_class = DdimSampler if sampler_name == "ddim" else Dpmpp2mSampler
     sampler = sampler_class(lmnet.weights["alphas_cumprod"], mx, diffusion_steps)
     sample = (
         sampler.prepare(lmnet.prepare_denoiser(condition), conditioning)
@@ -1438,8 +1484,9 @@ def _run_lmnet(
     """Generate and validate a lesion mask within the selected crop."""
     lm_started = time.perf_counter()
     optimized = options.inference_mode == "conditioned"
+    default_steps, sampler_name = _resolved_steps(options)
     diffusion_steps = (
-        options.diffusion_steps
+        default_steps
         if options.lmnet_diffusion_steps is None
         else options.lmnet_diffusion_steps
     )
@@ -1463,7 +1510,7 @@ def _run_lmnet(
         "crop_shape": list(LMNET_CROP),
         "diffusion_steps_requested": diffusion_steps,
         "diffusion_steps_actual": actual_steps,
-        "sampler": options.sampler,
+        "sampler": sampler_name,
         "attempts": attempts,
         "lesion_voxels": int(np.sum(lesion)),
         "finite": True,
@@ -1548,12 +1595,13 @@ def _run_linet(
     load_elapsed += time.perf_counter() - load_started
     nax_convolutions += len(linet.nax_weights)
     selection = (slice(None), slice(None), *_linet_latent_window(lesion))
+    default_steps, sampler_name = _resolved_steps(options)
     diffusion_steps = (
-        options.diffusion_steps
+        default_steps
         if options.linet_diffusion_steps is None
         else options.linet_diffusion_steps
     )
-    sampler_class = DdimSampler if options.sampler == "ddim" else Dpmpp2mSampler
+    sampler_class = DdimSampler if sampler_name == "ddim" else Dpmpp2mSampler
     sampler = sampler_class(linet.weights["alphas_cumprod"], mx, diffusion_steps)
     actual_steps = len(sampler.timesteps)
     mx.eval(mask)
@@ -1634,7 +1682,7 @@ def _run_linet(
         "output_shape": list(image.shape),
         "diffusion_steps_requested": diffusion_steps,
         "diffusion_steps_actual": actual_steps,
-        "sampler": options.sampler,
+        "sampler": sampler_name,
         "finite": True,
         "attention": (
             "source_explicit"
@@ -1844,16 +1892,17 @@ def _parse_options(
     adjacent_relationship: object,
     specific_features: object,
     bbox_center_voxel: object,
-    diffusion_steps: object,
+    diffusion_steps: object = None,
     seed: object,
     inference_mode: object,
     output_region: object = DEFAULT_OUTPUT_REGION,
     lesion_mask_supplied: bool = False,
     lmnet_diffusion_steps: object = None,
     linet_diffusion_steps: object = None,
-    sampler: object = "ddim",
+    sampler: object = None,
     decoder_mode: object = "reference",
     vq_mode: object = "whole",
+    preset: object = "default",
 ) -> LesionDiffusionOptions:
     """Validate request values and construct generation options."""
     for name, value in (
@@ -1869,12 +1918,21 @@ def _parse_options(
         ("specific_features", specific_features),
         ("inference_mode", inference_mode),
         ("output_region", output_region),
-        ("sampler", sampler),
         ("decoder_mode", decoder_mode),
         ("vq_mode", vq_mode),
+        ("preset", preset),
     ):
         if not isinstance(value, str):
             raise InvalidInputError(f"LesionDiffusion {name} must be a string")
+    if sampler is not None and not isinstance(sampler, str):
+        raise InvalidInputError("LesionDiffusion sampler must be a string")
+    if (
+        preset == "fast"
+        and lesion_mask_supplied
+        and diffusion_steps is None
+        and linet_diffusion_steps is None
+    ):
+        linet_diffusion_steps = 5
     _check_box_source(
         bbox_size_mm=bbox_size_mm,
         bbox_center_voxel=bbox_center_voxel,
@@ -1913,12 +1971,13 @@ def _parse_options(
         adjacent_relationship=cast(str, adjacent_relationship),
         specific_features=cast(str, specific_features),
         bbox_center_voxel=center,
-        diffusion_steps=cast(int, diffusion_steps),
+        diffusion_steps=cast(int | None, diffusion_steps),
         lmnet_diffusion_steps=cast(int | None, lmnet_diffusion_steps),
         linet_diffusion_steps=cast(int | None, linet_diffusion_steps),
-        sampler=cast(str, sampler),
+        sampler=sampler,
         decoder_mode=cast(str, decoder_mode),
         vq_mode=cast(str, vq_mode),
+        preset=cast(Literal["default", "fast"], preset),
         seed=cast(int, seed),
         inference_mode=cast(str, inference_mode),
         output_region=cast(str, output_region),
