@@ -237,7 +237,7 @@ requires-dist = [
     { name = "einops", marker = "extra == 'dev'", specifier = ">=0.8.1,<0.9" },
     { name = "einops", marker = "extra == 'reference'", specifier = "==0.8.2" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.100,<7" },
-    { name = "medmlx-core", extras = ["nifti"], specifier = ">=0.3.2,<0.4" },
+    { name = "medmlx-core", extras = ["nifti"], editable = "../medmlx/packages/core" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.32.5" },
     { name = "nibabel", specifier = ">=5.3,<6" },
     { name = "numpy", specifier = ">=2.2,<3" },
@@ -289,23 +289,43 @@ wheels = [
 
 [[package]]
 name = "medmlx-core"
-version = "0.3.2"
-source = { registry = "https://pypi.org/simple" }
+version = "0.3.6"
+source = { editable = "../medmlx/packages/core" }
 dependencies = [
     { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "mlx" },
     { name = "numpy" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/00/dd/b9aedeab4680324066d7a73f169182bdec0aab420b7f111808dbc4d4493d/medmlx_core-0.3.2.tar.gz", hash = "sha256:df809918a843eed915f4a505f1f779aa94e892f09439cff9d06ab49baee8a0b8", size = 104586, upload-time = "2026-11-23T11:34:04.636Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/60/8a/3a29849517e4077f5ceb477b414abb8c50a7f97463c6f65ec35daa000601/medmlx_core-0.3.2-py3-none-any.whl", hash = "sha256:dbc9b47baf25a3cbbffa06fd2efe114f1c7815a9e72fa95ae3f3ec0ac20ad976", size = 124029, upload-time = "2026-11-23T11:34:03.783Z" },
+    { name = "packaging" },
 ]
 
 [package.optional-dependencies]
 nifti = [
     { name = "nibabel" },
 ]
+
+[package.metadata]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.23,<1" },
+    { name = "huggingface-hub", specifier = ">=0.34,<2" },
+    { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.140,<7" },
+    { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32.4,<0.33" },
+    { name = "monai", marker = "extra == 'dev'", specifier = "==1.6.1" },
+    { name = "nibabel", marker = "extra == 'dev'", specifier = ">=5.4.2,<6" },
+    { name = "nibabel", marker = "extra == 'nifti'", specifier = ">=5.4.2,<6" },
+    { name = "numpy", specifier = ">=2.0,<3" },
+    { name = "numpy", marker = "extra == 'dev'", specifier = ">=2.2,<3" },
+    { name = "packaging", specifier = ">=24" },
+    { name = "pillow", marker = "extra == 'dev'", specifier = ">=13,<14" },
+    { name = "pyright", marker = "extra == 'dev'", specifier = "==1.1.414" },
+    { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.4,<10" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.13,<1" },
+    { name = "scipy", marker = "extra == 'dev'", specifier = ">=1.14,<2" },
+    { name = "scipy", marker = "extra == 'postprocess'", specifier = ">=1.14,<2" },
+    { name = "torch", marker = "extra == 'conversion'", specifier = ">=2.6,<3" },
+    { name = "torch", marker = "extra == 'dev'", specifier = "==2.14.1" },
+]
+provides-extras = ["conversion", "nifti", "postprocess", "dev"]
 
 [[package]]
 name = "mlx"

@@ -223,16 +223,15 @@ def _parity_outputs(variant: str) -> dict[str, HostArray]:
     """Materialize saved output values before the owned temporary directory is cleaned."""
     import mlx.core as mx
     import numpy as np
-
-    from lesiondiffusion_mlx._nifti import nib
+    from medmlx_core.volumes import read_volume
 
     prepared = _case(variant)
     pipeline = cast("tuple[Callable[[], RunResult]]", prepared["args"])[0]
     result = pipeline()
     outputs: dict[str, HostArray] = {}
     for role, path in result["outputs"].items():
-        image = nib.load(path)
-        outputs[role] = np.asarray(image.dataobj)
+        image = read_volume(path, dtype=None)
+        outputs[role] = image.data
         outputs[role + "_affine"] = image.affine
     for index, state in enumerate(cast(list[mx.array], mx.random.state)):
         outputs[f"rng_{index}"] = np.array(state)

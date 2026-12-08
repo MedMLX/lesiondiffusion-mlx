@@ -37,7 +37,7 @@ authors = [
   { name = "Alfredo Sandoval Jr." },
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.2,<0.4",
+  "medmlx-core[nifti]>=0.3.6,<0.4",
   "mlx==0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.2,<3",
@@ -84,6 +84,9 @@ addopts = "--strict-config --strict-markers"
 constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.3.0", "certifi>=2026.10.19"]
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[tool.uv.sources]
+medmlx-core = { path = "../medmlx/packages/core", editable = true }
 
 [tool.ruff]
 line-length = 100

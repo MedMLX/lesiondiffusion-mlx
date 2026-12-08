@@ -12,9 +12,9 @@ from typing import Protocol, TypedDict, cast
 
 import numpy as np
 import torch
+from medmlx_core.volumes import read_volume, write_volume
 
 from lesiondiffusion_mlx._arrays import HostArray
-from lesiondiffusion_mlx._nifti import nib
 from lesiondiffusion_mlx._reference import REFERENCE
 from tests._fixture_models import vq_weights
 from tests._torch import from_numpy
@@ -92,7 +92,7 @@ def main() -> None:
     sys.path[:0] = [str(args.reference_adapter), str(args.source / "pipeline")]
     adapter = cast(ReferenceAdapter, importlib.import_module("_upstream"))
     source = adapter.data_functions(args.source)
-    ct = np.asarray(nib.load(args.ct).dataobj, dtype=np.float32)
+    ct = read_volume(args.ct, dtype=np.float32).data
     torch.set_num_threads(1)
     args.output.mkdir(parents=True, exist_ok=True)
     fixtures = Path(__file__).resolve().parents[1] / "tests/fixtures/darwin-arm64"
@@ -131,7 +131,7 @@ def main() -> None:
                 arrays["orientation"] = orientation
                 with tempfile.TemporaryDirectory(prefix="lesion-vq-orientation-") as temporary:
                     path = Path(temporary) / "ct.nii.gz"
-                    nib.save(nib.Nifti1Image(orientation, np.eye(4)), path)
+                    write_volume(path, orientation, np.eye(4), dtype=orientation.dtype.type)
                     arrays["source"] = np.asarray(
                         source.load_nifty_volume_as_array(path)["data"], dtype=np.float32,
                     )

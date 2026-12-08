@@ -37,9 +37,9 @@ def main() -> None:
     if args.repeats < 3:
         parser.error("--repeats must be at least 3")
 
+    from medmlx_core import nax_conv as _nax_conv
     from medmlx_core.runtime import import_mlx
 
-    from lesiondiffusion_mlx import _nax_conv
     from lesiondiffusion_mlx.medmlx import load_stage
     from lesiondiffusion_mlx.mlx_model import LINET_CONFIG, LMNET_CONFIG, LdmUnet
 
@@ -60,7 +60,7 @@ def main() -> None:
     runtime.eval(x, timestep, context, *model.weights.values())
     settings = cast(dict[str, object], vars(_nax_conv))
     saved_rows = cast(int, settings["_SIMDGROUP_ROWS"])
-    saved_threshold = cast(int, settings["_SPLIT_BELOW_THREADGROUPS"])
+    saved_threshold = cast(int, settings["_SPLIT_TARGET_THREADGROUPS"])
     variants: dict[int, Callable[[mx.array, mx.array, mx.array], mx.array]] = {}
     retained_functions: list[Callable[[mx.array, mx.array, mx.array], mx.array]] = []
     outputs: dict[int, mx.array] = {}
@@ -70,7 +70,7 @@ def main() -> None:
     try:
         for rows in samples:
             settings["_SIMDGROUP_ROWS"] = rows
-            settings["_SPLIT_BELOW_THREADGROUPS"] = saved_threshold * saved_rows // rows
+            settings["_SPLIT_TARGET_THREADGROUPS"] = saved_threshold * saved_rows // rows
 
             def forward(a: mx.array, b: mx.array, c: mx.array) -> mx.array:
                 """Trace a distinct graph with the selected NAX launch geometry."""
@@ -111,7 +111,7 @@ def main() -> None:
                 peaks[rows].append(mx.get_peak_memory())
     finally:
         settings["_SIMDGROUP_ROWS"] = saved_rows
-        settings["_SPLIT_BELOW_THREADGROUPS"] = saved_threshold
+        settings["_SPLIT_TARGET_THREADGROUPS"] = saved_threshold
 
     report: dict[str, object] = {
         "stage": args.stage,

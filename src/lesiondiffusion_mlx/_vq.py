@@ -1,4 +1,4 @@
-"""Four-channel VQ search without a latent-position by codebook distance matrix."""
+"""Vector-quantized codebook search without a latent-position by codebook distance matrix."""
 
 from __future__ import annotations
 
@@ -11,22 +11,7 @@ if TYPE_CHECKING:
     from lesiondiffusion_mlx._typing import Array
 
 
-_SEARCH = r"""
-// One SIMD group searches one latent vector. Each lane visits every 32nd
-// code; the final reduction selects the smallest index on equal distances.
-const uint position = thread_position_in_grid.x / 32;
-const uint lane = thread_index_in_simdgroup;
-if (position >= P) return;
-T best = T(INFINITY);
-uint best_index = 0xffffffffu;
-for (uint code = lane; code < E; code += 32) {
-  // Match the four-term FP32 GEMM accumulator, then its output rounding.
-  float dot = float(z[position * 4]) * float(codebook[code * 4]);
-  dot = metal::fma(float(z[position * 4 + 1]), float(codebook[code * 4 + 1]), dot);
-  dot = metal::fma(float(z[position * 4 + 2]), float(codebook[code * 4 + 2]), dot);
-  dot = metal::fma(float(z[position * 4 + 3]), float(codebook[code * 4 + 3]), dot);
-  // The array expression rounds the norm sum, scaled product and subtraction
-  // separately. Keep these boundaries, especially for FP16 near ties.
+_SEARCH_REDUCE = r"""
   const T summed = T(z_norm[position] + codebook_norm[code]);
   const T doubled = T(T(2) * T(dot));
   const T distance = T(summed - doubled);
@@ -50,6 +35,39 @@ for (ushort offset = 16; offset > 0; offset /= 2) {
 if (lane == 0) indices[position] = best_index;
 """
 
+_SEARCH = r"""
+// One SIMD group searches one latent vector. Each lane visits every 32nd
+// code; the final reduction selects the smallest index on equal distances.
+const uint position = thread_position_in_grid.x / 32;
+const uint lane = thread_index_in_simdgroup;
+if (position >= P) return;
+T best = T(INFINITY);
+uint best_index = 0xffffffffu;
+for (uint code = lane; code < E; code += 32) {
+  // Match the four-term FP32 GEMM accumulator, then its output rounding.
+  float dot = float(z[position * 4]) * float(codebook[code * 4]);
+  dot = metal::fma(float(z[position * 4 + 1]), float(codebook[code * 4 + 1]), dot);
+  dot = metal::fma(float(z[position * 4 + 2]), float(codebook[code * 4 + 2]), dot);
+  dot = metal::fma(float(z[position * 4 + 3]), float(codebook[code * 4 + 3]), dot);
+  // The array expression rounds the norm sum, scaled product and subtraction
+  // separately. Keep these boundaries, especially for FP16 near ties.
+""" + _SEARCH_REDUCE
+
+_SEARCH_GENERAL = r"""
+const uint position = thread_position_in_grid.x / 32;
+const uint lane = thread_index_in_simdgroup;
+if (position >= P) return;
+T best = T(INFINITY);
+uint best_index = 0xffffffffu;
+const ulong z_base = ulong(position) * C;
+for (uint code = lane; code < E; code += 32) {
+  const ulong c_base = ulong(code) * C;
+  float dot = 0.0f;
+  for (uint c = 0; c < C; ++c) {
+    dot = metal::fma(float(z[z_base + c]), float(codebook[c_base + c]), dot);
+  }
+""" + _SEARCH_REDUCE
+
 
 @lru_cache(maxsize=1)
 def _search_kernel(mx: MlxRuntime) -> MetalKernel:
@@ -59,6 +77,18 @@ def _search_kernel(mx: MlxRuntime) -> MetalKernel:
         input_names=["z", "codebook", "z_norm", "codebook_norm"],
         output_names=["indices"],
         source=_SEARCH,
+        header="#pragma clang fp contract(off)\n",
+    )
+
+
+@lru_cache(maxsize=1)
+def _search_general_kernel(mx: MlxRuntime) -> MetalKernel:
+    """Compile once for arbitrary channel counts ``C`` without a distance matrix."""
+    return mx.fast.metal_kernel(
+        name="lesion_vq_nearest_general",
+        input_names=["z", "codebook", "z_norm", "codebook_norm"],
+        output_names=["indices"],
+        source=_SEARCH_GENERAL,
         header="#pragma clang fp contract(off)\n",
     )
 
@@ -77,6 +107,28 @@ def nearest_codebook4(z: Array, codebook: Array, codebook_norm: Array, mx: MlxRu
     return _search_kernel(mx)(
         inputs=[z, codebook, z_norm, codebook_norm],
         template=[("T", z.dtype), ("P", positions), ("E", int(codebook.shape[0]))],
+        grid=(positions * 32, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(positions,)],
+        output_dtypes=[mx.int32],
+    )[0]
+
+
+def nearest_codebook(z: Array, codebook: Array, codebook_norm: Array, mx: MlxRuntime) -> Array:
+    """Return nearest indices for ``(positions, C)`` vectors without a distance matrix."""
+    channels = int(z.shape[1])
+    if channels == 4:
+        return nearest_codebook4(z, codebook, codebook_norm, mx)
+    z_norm = mx.sum((z * z).astype(mx.float32), axis=1).astype(z.dtype)
+    positions = int(z.shape[0])
+    return _search_general_kernel(mx)(
+        inputs=[z, codebook, z_norm, codebook_norm],
+        template=[
+            ("T", z.dtype),
+            ("P", positions),
+            ("E", int(codebook.shape[0])),
+            ("C", channels),
+        ],
         grid=(positions * 32, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(positions,)],

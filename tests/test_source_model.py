@@ -26,10 +26,10 @@ if TYPE_CHECKING:
 
 import numpy as np
 import pytest
+from medmlx_core.volumes import read_volume
 
 from lesiondiffusion_mlx import DdimSampler, lesion_diffusion_timesteps
 from lesiondiffusion_mlx._arrays import NumericArray
-from lesiondiffusion_mlx._nifti import nib
 from lesiondiffusion_mlx.mlx_model import (
     LMNET_CONFIG,
     LdmUnet,
@@ -181,7 +181,7 @@ def test_vq_encoder_decoder_match_source(oracle: tuple[TorchModule, MlxRuntime])
         "MEDMLX_TEST_CT",
         str(Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"),
     ))
-    ct = np.asarray(nib.load(path).dataobj, dtype=np.float32)[100:108, 210:222, 55:71]
+    ct = read_volume(path, dtype=np.float32).data[100:108, 210:222, 55:71]
     x = from_numpy(np.clip(ct / np.float32(1024), -1, 1)[None, None].copy())
     with torch.no_grad():
         z = quant_conv(encoder(x))

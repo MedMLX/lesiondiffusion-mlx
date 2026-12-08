@@ -16,19 +16,20 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
-from medmlx_core.ops import conv3d_ncdhw
-
-from lesiondiffusion_mlx._arrays import NumericArray
-from lesiondiffusion_mlx._attention import flash_attention, flash_eligible
-from lesiondiffusion_mlx._nax_conv import (
-    DISABLE_ENV,
-    nax_available,
+from medmlx_core.flash_attention import flash_attention, flash_eligible
+from medmlx_core.nax_conv import (
+    DISABLE_ENV as _CORE_DISABLE_ENV,
+)
+from medmlx_core.nax_conv import (
     nax_conv3d,
     nax_eligible,
     pack_upsample_weight,
     pack_weight,
 )
-from lesiondiffusion_mlx.mlx_model import SourceLayers
+from medmlx_core.ops import conv3d_ncdhw
+
+from lesiondiffusion_mlx._arrays import NumericArray
+from lesiondiffusion_mlx.mlx_model import NAX_DISABLE_ENV, SourceLayers, nax_available
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -126,11 +127,18 @@ def test_nax_scales_overflowing_branch_before_store_and_residual(
     spatial = 4 if upsample else 2
     shape = (1, 1, spatial, spatial, spatial)
     residual = mx.full(shape, 8192.0, dtype=mx.float16) if with_residual else None
-    pack = pack_upsample_weight if upsample else pack_weight
+    def _pack(w: Array, rt: MlxRuntime) -> Array:
+        return (
+            pack_upsample_weight(w, rt, layout="ncdhw")
+            if upsample
+            else pack_weight(w, rt, layout="ncdhw")
+        )
+
     actual = nax_conv3d(
         x,
-        pack(weight, mx),
+        _pack(weight, mx),
         bias,
+        layout="ncdhw",
         upsample=upsample,
         residual=residual,
         output_scale=0.25,
@@ -158,10 +166,12 @@ def test_nax_conv_accumulates_in_fp32_and_rounds_once(
     """Verify FP32 convolution accumulation and one final half rounding."""
     _skip_without_nax(mx)
     x, weight, bias = _case(mx, shape, out_channels, 3, seed=sum(shape))
-    assert nax_eligible(weight)
+    assert nax_eligible(weight, layout="ncdhw")
     # Feed a transposed view, as layers may, not a contiguous copy.
     view = mx.transpose(mx.contiguous(mx.transpose(x, (0, 2, 3, 4, 1))), (0, 4, 1, 2, 3))
-    actual = nax_conv3d(view, pack_weight(weight, mx), bias, stride=stride, mx=mx)
+    actual = nax_conv3d(
+        view, pack_weight(weight, mx, layout="ncdhw"), bias, layout="ncdhw", stride=stride, mx=mx
+    )
     mx.eval(actual)
     assert actual.dtype == mx.float16
     extents = tuple((size - 1) // stride + 1 for size in shape[2:])
@@ -183,7 +193,13 @@ def test_nax_conv_adds_batch_bias_and_residual_before_rounding(
     bias = create(rng.normal(size=(2, 64)).astype(np.float32))
     residual = create(rng.normal(size=(2, 64, 4, 4, 4)).astype(np.float16))
     actual = nax_conv3d(
-        x, pack_weight(weight, mx), bias, residual=residual, output_scale=output_scale, mx=mx
+        x,
+        pack_weight(weight, mx, layout="ncdhw"),
+        bias,
+        layout="ncdhw",
+        residual=residual,
+        output_scale=output_scale,
+        mx=mx,
     )
     mx.eval(actual)
     products, _, magnitude = _reference(mx, x, weight, None, padding=1)
@@ -198,7 +214,14 @@ def test_nax_upsample_conv_matches_conv_of_nearest_upsampling(mx: MlxRuntime) ->
     """Compare fused upsample convolution with explicit nearest upsampling."""
     _skip_without_nax(mx)
     x, weight, bias = _case(mx, (2, 32, 3, 5, 4), 64, 3, seed=21)
-    actual = nax_conv3d(x, pack_upsample_weight(weight, mx), bias, upsample=True, mx=mx)
+    actual = nax_conv3d(
+        x,
+        pack_upsample_weight(weight, mx, layout="ncdhw"),
+        bias,
+        layout="ncdhw",
+        upsample=True,
+        mx=mx,
+    )
     mx.eval(actual)
     upsampled = x
     for axis in (2, 3, 4):
@@ -268,9 +291,14 @@ def test_nax_conv_fp32_exact_mode_matches_float64(
     _skip_without_nax(mx)
     x, weight, bias = _fp32_case(shape, out_channels, seed=sum(shape))
     create = mx.array
-    packed = pack_weight(create(weight.astype(np.float32)), mx)
+    packed = pack_weight(create(weight.astype(np.float32)), mx, layout="ncdhw")
     actual = nax_conv3d(
-        create(x.astype(np.float32)), packed, create(bias.astype(np.float32)), stride=stride, mx=mx
+        create(x.astype(np.float32)),
+        packed,
+        create(bias.astype(np.float32)),
+        layout="ncdhw",
+        stride=stride,
+        mx=mx,
     )
     mx.eval(actual)
     assert actual.dtype == mx.float32
@@ -292,8 +320,9 @@ def test_nax_conv_fp32_exact_mode_upsamples_with_bias_and_residual(mx: MlxRuntim
     create = mx.array
     actual = nax_conv3d(
         create(x.astype(np.float32)),
-        pack_upsample_weight(create(weight.astype(np.float32)), mx),
+        pack_upsample_weight(create(weight.astype(np.float32)), mx, layout="ncdhw"),
         create(bias.astype(np.float32)),
+        layout="ncdhw",
         upsample=True,
         residual=create(residual.astype(np.float32)),
         mx=mx,
@@ -423,7 +452,8 @@ def test_flash_attention_matches_float64_softmax(
     if kernel.startswith("nax"):
         _skip_without_nax(mx)
     else:
-        monkeypatch.setenv(DISABLE_ENV, "0")
+        monkeypatch.setenv(_CORE_DISABLE_ENV, "0")
+        monkeypatch.setenv(NAX_DISABLE_ENV, "0")
     rng = np.random.default_rng(length + keys)
     create = mx.array
     # Scaled inputs give peaked softmax rows, exercising the running maximum.

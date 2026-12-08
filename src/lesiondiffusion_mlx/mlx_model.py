@@ -12,17 +12,28 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Final, Protocol, cast
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
 
     from lesiondiffusion_mlx._typing import Array
 
+from medmlx_core.flash_attention import flash_attention, flash_eligible
 from medmlx_core.group_norm import (
     group_norm_affine,
     native_group_norm,
     native_group_norm_eligible,
+)
+from medmlx_core.nax_conv import (
+    nax_available as _core_nax_available,
+)
+from medmlx_core.nax_conv import (
+    nax_conv3d,
+    nax_eligible,
+    nax_single_slab,
+    pack_upsample_weight,
+    pack_weight,
 )
 from medmlx_core.ops import (
     conv3d_ncdhw,
@@ -32,16 +43,15 @@ from medmlx_core.ops import (
 )
 from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_conv3d_eligible
 
-from lesiondiffusion_mlx._attention import flash_attention, flash_eligible
-from lesiondiffusion_mlx._nax_conv import (
-    nax_available,
-    nax_conv3d,
-    nax_eligible,
-    pack_upsample_weight,
-    pack_weight,
-)
 from lesiondiffusion_mlx._source_half import conv3d_half, group_norm_half
 from lesiondiffusion_mlx._spatial import resize_nearest
+
+NAX_DISABLE_ENV: Final = "LESIONDIFFUSION_NAX_CONV"
+
+
+def nax_available(mx: MlxRuntime) -> bool:
+    """Return whether this process should use the NAX Metal kernels."""
+    return _core_nax_available(mx, disable_env=NAX_DISABLE_ENV)
 
 
 @dataclass(frozen=True)
@@ -131,11 +141,11 @@ class SourceLayers:
                 if (
                     name.endswith(".weight")
                     and weight.dtype in packed_dtypes
-                    and nax_eligible(weight)
+                    and nax_eligible(weight, layout="ncdhw")
                 ):
                     key = name.removesuffix(".weight")
                     pack = pack_upsample_weight if _UPSAMPLE_CONV.search(key) else pack_weight
-                    self.nax_weights[key] = pack(weight, mx)
+                    self.nax_weights[key] = pack(weight, mx, layout="ncdhw")
             mx.eval(*self.nax_weights.values())
 
     def _packed_weight(self, key: str) -> Array | None:
@@ -149,29 +159,23 @@ class SourceLayers:
         )
         if not (
             self.native_kernels and weight.dtype in dtypes
-            and nax_eligible(weight) and nax_available(self.mx)
+            and nax_eligible(weight, layout="ncdhw") and nax_available(self.mx)
         ):
             return None
         pack = pack_upsample_weight if _UPSAMPLE_CONV.search(key) else pack_weight
-        packed = pack(weight, self.mx)
+        packed = pack(weight, self.mx, layout="ncdhw")
         self.mx.eval(packed)
         self.nax_weights[key] = packed
         return packed
 
-    def conv(self, x: Array, key: str, *, padding: int = 1, stride: int = 1) -> Array:
-        """Apply a source-keyed 3-D convolution to channels-first ``(B, C, D, H, W)``.
-
-        ``padding`` and ``stride`` apply equally to each spatial axis; bias is
-        optional. The class-level arithmetic selection controls the FP16 path.
-        Native padding-1 3x3x3 convolutions (stride 1 or 2) with a prepacked
-        weight of the input's dtype use the NAX kernel, which adds bias before
-        its single FP16 rounding, or in exact FP32 mode before its FP32 store.
-        """
+    def _conv_op(
+        self, x: Array, key: str, *, padding: int = 1, stride: int = 1, packed: Array | None = None
+    ) -> Array:
+        """Graph-pure convolution step (no eager evaluation or weight packing)."""
         mx = self.mx
         weight, bias = self.weights[key + ".weight"], self.weights.get(key + ".bias")
         if x.dtype == mx.float16 and self.source_arithmetic:
             return conv3d_half(x, weight, bias, padding=padding, stride=stride, mx=mx)
-        packed = self._packed_weight(key)
         if (
             packed is not None
             and packed.ndim == 2
@@ -181,12 +185,8 @@ class SourceLayers:
         ):
             if bias is None:
                 bias = mx.zeros((int(weight.shape[0]),), dtype=x.dtype)
-            return nax_conv3d(x, packed, bias, stride=stride, mx=mx)
+            return nax_conv3d(x, packed, bias, layout="ncdhw", stride=stride, mx=mx)
         if self.native_kernels and weight.shape[2:] == (1, 1, 1) and padding == 0 and stride == 1:
-            # A pointwise NCDHW convolution is W (O, C) @ x (C, DHW) per batch
-            # item, which needs no layout transposes. Like conv3d, the product
-            # is rounded to the input dtype before the separate bias add, and
-            # FP32 follows the same MLX_ENABLE_TF32 policy as conv3d.
             batch, channels = int(x.shape[0]), int(x.shape[1])
             output = mx.reshape(weight, tuple(weight.shape[:2])) @ mx.reshape(
                 x, (batch, channels, -1)
@@ -208,6 +208,19 @@ class SourceLayers:
             padding=padding,
             stride=stride,
             mx=mx,
+        )
+
+    def conv(self, x: Array, key: str, *, padding: int = 1, stride: int = 1) -> Array:
+        """Apply a source-keyed 3-D convolution to channels-first ``(B, C, D, H, W)``.
+
+        ``padding`` and ``stride`` apply equally to each spatial axis; bias is
+        optional. The class-level arithmetic selection controls the FP16 path.
+        Native padding-1 3x3x3 convolutions (stride 1 or 2) with a prepacked
+        weight of the input's dtype use the NAX kernel, which adds bias before
+        its single FP16 rounding, or in exact FP32 mode before its FP32 store.
+        """
+        return self._conv_op(
+            x, key, padding=padding, stride=stride, packed=self._packed_weight(key)
         )
 
     def dense(self, x: Array, key: str) -> Array:
@@ -240,12 +253,8 @@ class SourceLayers:
                 bias = bias.astype(self.mx.float32)
         return x, weight, bias
 
-    def norm(self, x: Array, key: str, *, groups: int, eps: float) -> Array:
-        """Apply affine group normalization to NCDHW input, returning its dtype.
-
-        ``groups`` must divide the channel count; ``eps`` is the variance epsilon.
-        Both scale and bias must be present under ``key``.
-        """
+    def _norm_op(self, x: Array, key: str, *, groups: int, eps: float) -> Array:
+        """Graph-pure group normalization (no eager evaluation)."""
         if self.native_kernels and native_group_norm_eligible(x, groups):
             return self._native_norm(x, key, groups=groups, eps=eps, silu=False)
         if x.dtype == self.mx.float16:
@@ -268,6 +277,20 @@ class SourceLayers:
             mx=self.mx,
         ).astype(x.dtype)
 
+    def norm(self, x: Array, key: str, *, groups: int, eps: float) -> Array:
+        """Apply affine group normalization to NCDHW input, returning its dtype.
+
+        ``groups`` must divide the channel count; ``eps`` is the variance epsilon.
+        Both scale and bias must be present under ``key``.
+        """
+        return self._norm_op(x, key, groups=groups, eps=eps)
+
+    def _norm_silu_op(self, x: Array, key: str, *, groups: int, eps: float) -> Array:
+        """Graph-pure normalized activation using ``_silu_op``."""
+        if self.native_kernels and native_group_norm_eligible(x, groups):
+            return self._native_norm(x, key, groups=groups, eps=eps, silu=True)
+        return self._silu_op(self._norm_op(x, key, groups=groups, eps=eps))
+
     def norm_silu(self, x: Array, key: str, *, groups: int, eps: float) -> Array:
         """Group-normalize, then apply this class's SiLU; native kernels fuse both.
 
@@ -278,6 +301,21 @@ class SourceLayers:
             return self._native_norm(x, key, groups=groups, eps=eps, silu=True)
         return self.silu(self.norm(x, key, groups=groups, eps=eps))
 
+    def _upsample_conv_op(self, x: Array, key: str, *, packed: Array | None) -> Array:
+        """Graph-pure nearest 2x upsampling plus padding-1 conv."""
+        mx = self.mx
+        weight = self.weights[key + ".weight"]
+        if packed is None or packed.ndim != 3 or x.dtype != weight.dtype:
+            return self._conv_op(
+                self.resize_nearest(x, tuple(2 * int(s) for s in x.shape[2:])),
+                key,
+                packed=packed,
+            )
+        bias = self.weights.get(key + ".bias")
+        if bias is None:
+            bias = mx.zeros((int(weight.shape[0]),), dtype=x.dtype)
+        return nax_conv3d(x, packed, bias, layout="ncdhw", upsample=True, mx=mx)
+
     def upsample_conv(self, x: Array, key: str) -> Array:
         """Nearest 2x upsampling of NCDHW ``x``, then the padding-1 conv ``key``.
 
@@ -286,17 +324,9 @@ class SourceLayers:
         Folded FP16 weights round each merged tap sum once; FP32 weights keep
         the FP32 sums.
         """
-        mx = self.mx
-        packed = self._packed_weight(key)
-        weight = self.weights[key + ".weight"]
-        if packed is None or packed.ndim != 3 or x.dtype != weight.dtype:
-            return self.conv(self.resize_nearest(x, tuple(2 * int(s) for s in x.shape[2:])), key)
-        bias = self.weights.get(key + ".bias")
-        if bias is None:
-            bias = mx.zeros((int(weight.shape[0]),), dtype=x.dtype)
-        return nax_conv3d(x, packed, bias, upsample=True, mx=mx)
+        return self._upsample_conv_op(x, key, packed=self._packed_weight(key))
 
-    def norm_silu_conv(
+    def _norm_silu_conv_op(
         self,
         x: Array,
         norm_key: str,
@@ -304,24 +334,12 @@ class SourceLayers:
         *,
         groups: int,
         eps: float,
+        packed: Array | None,
         shift: Array | None = None,
         residual: Array | None = None,
     ) -> Array:
-        """``residual + (conv(norm_silu(x)) + shift)`` with a padding-1 convolution.
-
-        ``shift`` is an optional per-batch, per-output-channel ``(B, O)`` term
-        broadcast over space, such as a projected time embedding; ``residual``
-        is an optional NCDHW tensor of the output's shape. On the NAX path the
-        normalize-SiLU result is never materialized: group statistics become a
-        per-channel affine that the convolution's input packing applies before
-        rounding to FP16 once, matching ``norm_silu``. The convolution, bias,
-        shift and residual are then summed in FP32 and rounded once, where the
-        separate operations round after each addition. FP32 networks take the
-        same path in exact mode, which splits the prepared input instead of
-        rounding it and stores the FP32 sum.
-        """
+        """Graph-pure ``residual + (conv(norm_silu(x)) + shift)`` without eager eval."""
         mx = self.mx
-        packed = self._packed_weight(conv_key)
         if (
             packed is None
             or packed.ndim != 2
@@ -329,7 +347,9 @@ class SourceLayers:
             or not self.native_kernels
             or not native_group_norm_eligible(x, groups)
         ):
-            y = self.conv(self.norm_silu(x, norm_key, groups=groups, eps=eps), conv_key)
+            y = self._conv_op(
+                self._norm_silu_op(x, norm_key, groups=groups, eps=eps), conv_key, packed=packed
+            )
             if shift is not None:
                 y = y + shift[:, :, None, None, None]
             return y if residual is None else residual + y
@@ -348,11 +368,40 @@ class SourceLayers:
             bias = mx.zeros((out_channels,), dtype=x.dtype)
         if shift is not None:
             bias = bias.astype(mx.float32) + shift.astype(mx.float32)
-        return nax_conv3d(x, packed, bias, affine=affine, silu=True, residual=residual, mx=mx)
+        return nax_conv3d(
+            x, packed, bias, layout="ncdhw", affine=affine, silu=True, residual=residual, mx=mx
+        )
+
+    def norm_silu_conv(
+        self,
+        x: Array,
+        norm_key: str,
+        conv_key: str,
+        *,
+        groups: int,
+        eps: float,
+        shift: Array | None = None,
+        residual: Array | None = None,
+    ) -> Array:
+        """``residual + (conv(norm_silu(x)) + shift)`` with a padding-1 convolution."""
+        return self._norm_silu_conv_op(
+            x,
+            norm_key,
+            conv_key,
+            groups=groups,
+            eps=eps,
+            packed=self._packed_weight(conv_key),
+            shift=shift,
+            residual=residual,
+        )
+
+    def _silu_op(self, x: Array) -> Array:
+        """Graph-pure SiLU in the input dtype."""
+        return silu(x, self.mx)
 
     def silu(self, x: Array) -> Array:
         """SiLU in the input dtype; the UNet overrides this with one FP32 rounding."""
-        return silu(x, self.mx)
+        return self._silu_op(x)
 
     def _native_norm(self, x: Array, key: str, *, groups: int, eps: float, silu: bool) -> Array:
         """Apply the native group-normalization kernel with optional SiLU."""
@@ -415,7 +464,7 @@ class LdmUnet(SourceLayers):
         self.config = config
         self.fused_attention = fused_attention
 
-    def silu(self, x: Array) -> Array:
+    def _silu_op(self, x: Array) -> Array:
         # Source nn.SiLU rounds once after the activation. VQ's separate
         # sigmoid/product deliberately retains its two half rounding steps.
         """Apply SiLU with FP32 intermediate rounding and restore the input dtype."""
@@ -472,9 +521,15 @@ class LdmUnet(SourceLayers):
             else projected_kv
         )
         depth = q.shape[-1] // heads
-        if self.fused_attention and depth == 32 and flash_eligible(q, k, heads, mx):
+        if (
+            self.fused_attention
+            and depth == 32
+            and flash_eligible(q, k, heads, mx, disable_env=NAX_DISABLE_ENV)
+        ):
             # Unpadded 32-wide heads in the projection layout; FP16 uses native NAX.
-            result = flash_attention(q, k, v, heads=heads, scale=depth**-0.5, mx=mx)
+            result = flash_attention(
+                q, k, v, heads=heads, scale=depth**-0.5, disable_env=NAX_DISABLE_ENV, mx=mx
+            )
             return self.dense(result, key + ".to_out.0")
 
         def split(tensor: Array) -> Array:
@@ -704,6 +759,9 @@ def vq_decode_layers[T](layers: _VqLayers[T], x: T) -> T:
     )
 
 
+_VQ_DISTANCE_BYTES = 128 << 20
+
+
 class VqAutoencoder(SourceLayers):
     """Upstream's 3-D VQ autoencoder, as used by LINet: factor-two spatial latent.
 
@@ -711,13 +769,9 @@ class VqAutoencoder(SourceLayers):
     half the spatial size (rounded down); ``decode`` snaps latent vectors to their
     nearest codebook entry and returns twice the latent's spatial size.
 
-    Convolution, normalization and SiLU outputs are evaluated as they are built, so
-    the autoencoder must not be traced by ``mx.compile``. Full-resolution activations
-    are 96-channel volumes (629 MB in FP16 on a 160x160x128 grid). MLX keeps each op's
-    inputs alive until its command buffer completes and lets about ten buffers run
-    ahead, so an unsynchronized chain of such ops holds several times its live set:
-    this halves the encoder and decoder peaks. Evaluation order does not change the
-    arithmetic.
+    Each block's output is evaluated before the next so full-resolution 96-channel
+    activations stay bounded in memory, while inner conv/norm/SiLU/residual blocks
+    are compiled via ``mx.compile`` after eager weight packing.
     """
 
     _codebook_norm_cache: tuple[Array, Array] | None = None
@@ -735,18 +789,88 @@ class VqAutoencoder(SourceLayers):
             weights, mx, source_arithmetic=source_arithmetic,
             native_kernels=native_kernels, prepack=False,
         )
+        self._compiled_blocks: dict[tuple[object, ...], Callable[..., Array]] = {}
+
+    def _compile_block[**P](
+        self, cache_key: tuple[object, ...], fn: Callable[P, Array]
+    ) -> Callable[P, Array]:
+        """Compile and cache an inner VQ block without tracing weight packing or eval."""
+        compiled = self._compiled_blocks.get(cache_key)
+        if compiled is None:
+            compiled = self.mx.compile(fn)
+            self._compiled_blocks[cache_key] = compiled
+        return cast("Callable[P, Array]", compiled)
+
+    def _nax_uses_single_slab(
+        self,
+        x: Array,
+        key: str,
+        packed: Array | None,
+        *,
+        padding: int = 1,
+        stride: int = 1,
+        upsample: bool = False,
+    ) -> bool:
+        """Whether calling NAX for ``key`` runs in one slab without ``mx.eval``."""
+        weight = self.weights[key + ".weight"]
+        if packed is None or x.dtype != weight.dtype:
+            return True
+        batch, in_channels, depth, height, width = (int(size) for size in x.shape)
+        if upsample:
+            if packed.ndim == 3:
+                return True
+            depth, height, width = 2 * depth, 2 * height, 2 * width
+        elif packed.ndim != 2 or padding != 1 or stride not in (1, 2):
+            return True
+        return nax_single_slab(
+            batch,
+            depth,
+            height,
+            width,
+            in_channels,
+            exact=(x.dtype == self.mx.float32),
+            stride=stride,
+            upsample=False,
+            out_channels=int(weight.shape[0]),
+        )
 
     def conv(self, x: Array, key: str, *, padding: int = 1, stride: int = 1) -> Array:
-        """Apply ``SourceLayers.conv`` and evaluate the result."""
-        return self._evaluated(super().conv(x, key, padding=padding, stride=stride))
+        """Apply compiled ``SourceLayers._conv_op`` and evaluate the result."""
+        packed = self._packed_weight(key)
+
+        def step(inp: Array, p: Array | None) -> Array:
+            return self._conv_op(inp, key, padding=padding, stride=stride, packed=p)
+
+        if not self._nax_uses_single_slab(x, key, packed, padding=padding, stride=stride):
+            return self._evaluated(step(x, packed))
+        compiled = self._compile_block(
+            ("conv", key, padding, stride, x.dtype, packed is not None),
+            step,
+        )
+        return self._evaluated(compiled(x, packed))
 
     def norm(self, x: Array, key: str, *, groups: int, eps: float) -> Array:
-        """Apply ``SourceLayers.norm`` and evaluate the result."""
-        return self._evaluated(super().norm(x, key, groups=groups, eps=eps))
+        """Apply ``SourceLayers._norm_op`` and evaluate the result."""
+        return self._evaluated(self._norm_op(x, key, groups=groups, eps=eps))
 
     def silu(self, x: Array) -> Array:
-        """Apply ``SourceLayers.silu`` and evaluate the result."""
-        return self._evaluated(super().silu(x))
+        """Apply ``SourceLayers._silu_op`` and evaluate the result."""
+        return self._evaluated(self._silu_op(x))
+
+    def upsample_conv(self, x: Array, key: str) -> Array:
+        """Apply compiled ``SourceLayers._upsample_conv_op`` and evaluate the result."""
+        packed = self._packed_weight(key)
+
+        def step(inp: Array, p: Array | None) -> Array:
+            return self._upsample_conv_op(inp, key, packed=p)
+
+        if not self._nax_uses_single_slab(x, key, packed, upsample=True):
+            return self._evaluated(step(x, packed))
+        compiled = self._compile_block(
+            ("upsample_conv", key, x.dtype, packed is not None),
+            step,
+        )
+        return self._evaluated(compiled(x, packed))
 
     def norm_silu_conv(
         self,
@@ -759,12 +883,40 @@ class VqAutoencoder(SourceLayers):
         shift: Array | None = None,
         residual: Array | None = None,
     ) -> Array:
-        """Apply ``SourceLayers.norm_silu_conv`` and evaluate the result."""
-        return self._evaluated(
-            super().norm_silu_conv(
-                x, norm_key, conv_key, groups=groups, eps=eps, shift=shift, residual=residual
+        """Apply compiled ``SourceLayers._norm_silu_conv_op`` and evaluate once."""
+        packed = self._packed_weight(conv_key)
+
+        def step(
+            inp: Array, p: Array | None, sh: Array | None, res: Array | None
+        ) -> Array:
+            return self._norm_silu_conv_op(
+                inp,
+                norm_key,
+                conv_key,
+                groups=groups,
+                eps=eps,
+                packed=p,
+                shift=sh,
+                residual=res,
             )
+
+        if not self._nax_uses_single_slab(x, conv_key, packed):
+            return self._evaluated(step(x, packed, shift, residual))
+        compiled = self._compile_block(
+            (
+                "norm_silu_conv",
+                norm_key,
+                conv_key,
+                groups,
+                eps,
+                x.dtype,
+                packed is not None,
+                shift is not None,
+                residual is not None,
+            ),
+            step,
         )
+        return self._evaluated(compiled(x, packed, shift, residual))
 
     def _evaluated(self, x: Array) -> Array:
         """Evaluate ``x`` so the queued GPU work releases its inputs."""
@@ -774,8 +926,41 @@ class VqAutoencoder(SourceLayers):
     def residual(self, x: Array, key: str) -> Array:
         """Apply one VQ autoencoder residual block."""
         h = self.norm_silu_conv(x, key + ".norm1", key + ".conv1", groups=16, eps=1e-6)
-        if key + ".nin_shortcut.weight" in self.weights:
-            x = self.conv(x, key + ".nin_shortcut", padding=0)
+        shortcut_key = key + ".nin_shortcut"
+        has_shortcut = shortcut_key + ".weight" in self.weights
+        if has_shortcut and type(self).norm_silu_conv is VqAutoencoder.norm_silu_conv:
+            packed = self._packed_weight(key + ".conv2")
+            shortcut_packed = self._packed_weight(shortcut_key)
+
+            def tail(
+                hidden: Array, skip: Array, p: Array | None, sp: Array | None
+            ) -> Array:
+                return self._norm_silu_conv_op(
+                    hidden,
+                    key + ".norm2",
+                    key + ".conv2",
+                    groups=16,
+                    eps=1e-6,
+                    packed=p,
+                    residual=self._conv_op(skip, shortcut_key, padding=0, packed=sp),
+                )
+
+            if not self._nax_uses_single_slab(h, key + ".conv2", packed):
+                return self._evaluated(tail(h, x, packed, shortcut_packed))
+            compiled = self._compile_block(
+                (
+                    "residual_tail",
+                    key,
+                    x.dtype,
+                    h.dtype,
+                    packed is not None,
+                    shortcut_packed is not None,
+                ),
+                tail,
+            )
+            return self._evaluated(compiled(h, x, packed, shortcut_packed))
+        if has_shortcut:
+            x = self.conv(x, shortcut_key, padding=0)
         return self.norm_silu_conv(
             h, key + ".norm2", key + ".conv2", groups=16, eps=1e-6, residual=x
         )
@@ -786,21 +971,36 @@ class VqAutoencoder(SourceLayers):
 
     def downsample(self, x: Array, key: str) -> Array:
         """Pad the upper edge of each axis before the valid stride-two convolution."""
-        x = self.mx.pad(x, [(0, 0), (0, 0), (0, 1), (0, 1), (0, 1)])
-        return self.conv(x, key, padding=0, stride=2)
+        packed = self._packed_weight(key)
+
+        def step(inp: Array, p: Array | None) -> Array:
+            return self._conv_op(
+                self.mx.pad(inp, [(0, 0), (0, 0), (0, 1), (0, 1), (0, 1)]),
+                key,
+                padding=0,
+                stride=2,
+                packed=p,
+            )
+
+        compiled = self._compile_block(
+            ("downsample", key, x.dtype, packed is not None),
+            step,
+        )
+        return self._evaluated(compiled(x, packed))
 
     def quantize(self, z: Array, *, chunk_size: int = 4096) -> Array:
         """Select a nearest codebook entry for each latent vector of NCDHW ``z``.
 
         Nearest means smallest computed squared Euclidean distance. Native
-        four-channel inference searches the codebook in one Metal dispatch without
-        a distance matrix; other paths use ``chunk_size`` positions at a time.
-        Codebook norms are reused until the codebook array is replaced. The source's
+        inference searches the codebook in one Metal dispatch without a distance
+        matrix; other paths use bounded chunks with asynchronous evaluation to
+        avoid synchronous stalls while keeping peak memory bounded. Codebook norms
+        are reused until the codebook array is replaced. The source's
         straight-through expression ``z + (selected - z)`` is retained, so rounding
         can make the result differ from the selected entry. Selection is
         discontinuous, so tiny rounding differences can change a chosen code.
         """
-        from lesiondiffusion_mlx._vq import nearest_codebook4
+        from lesiondiffusion_mlx._vq import nearest_codebook
 
         if chunk_size <= 0:
             raise ValueError("VQ chunk_size must be positive")
@@ -821,20 +1021,32 @@ class VqAutoencoder(SourceLayers):
         if (
             self.native_kernels
             and not self.source_arithmetic
-            and flat.shape[1] == 4
             and flat.shape[0] > 0
             and codebook.shape[0] > 0
             and flat.dtype == codebook.dtype
             and flat.dtype in (mx.float16, mx.float32)
         ):
-            selected = codebook[nearest_codebook4(flat, codebook, codebook_norm, mx)]
+            selected = codebook[nearest_codebook(flat, codebook, codebook_norm, mx)]
             quantized = flat + (selected - flat)
             return mx.transpose(
                 mx.reshape(quantized, (shape[0], *shape[2:], shape[1])), (0, 4, 1, 2, 3)
             )
-        pieces: list[Array] = []
-        for start in range(0, flat.shape[0], chunk_size):
-            part = flat[start : start + chunk_size]
+        positions = int(flat.shape[0])
+        if positions == 0:
+            return mx.zeros(shape, dtype=flat.dtype)
+        batch_size = (
+            max(
+                chunk_size,
+                min(
+                    positions,
+                    _VQ_DISTANCE_BYTES // max(1, int(codebook.shape[0]) * flat.dtype.size),
+                ),
+            )
+            if chunk_size == 4096
+            else chunk_size
+        )
+
+        def quantize_slice(part: Array) -> Array:
             distance = (
                 mx.sum((part * part).astype(mx.float32), axis=1, keepdims=True).astype(part.dtype)
                 + codebook_norm[None]
@@ -843,12 +1055,22 @@ class VqAutoencoder(SourceLayers):
             selected = codebook[mx.argmin(distance, axis=1)]
             # Upstream VectorQuantizer retains its straight-through arithmetic
             # during inference too; fp16 cancellation changes the returned values.
-            quantized = part + (selected - part)
-            mx.eval(quantized)
-            pieces.append(quantized)
-            del part, distance, selected
+            return part + (selected - part)
+
+        if positions <= batch_size:
+            combined = quantize_slice(flat)
+        else:
+            pieces: list[Array] = []
+            for start in range(0, positions, batch_size):
+                quantized = quantize_slice(flat[start : start + batch_size])
+                mx.async_eval(quantized)
+                pieces.append(quantized)
+                if len(pieces) >= 2:
+                    mx.eval(pieces[-2])
+            mx.eval(pieces[-1])
+            combined = mx.concatenate(pieces)
         return mx.transpose(
-            mx.reshape(mx.concatenate(pieces), (shape[0], *shape[2:], shape[1])),
+            mx.reshape(combined, (shape[0], *shape[2:], shape[1])),
             (0, 4, 1, 2, 3),
         )
 
@@ -863,13 +1085,27 @@ class VqAutoencoder(SourceLayers):
 class BiomedTextEncoder(SourceLayers):
     """PubMedBERT CLS pooling and OpenCLIP MLP projection on Metal."""
 
-    def __call__(self, token_ids: Array) -> Array:
-        """Embed token id sequences ``(N, L)`` as vectors ``(N, D_ctx)``.
+    def __init__(
+        self,
+        weights: Mapping[str, Array],
+        mx: MlxRuntime,
+        *,
+        source_arithmetic: bool = True,
+        native_kernels: bool | None = None,
+        prepack: bool = True,
+    ):
+        """Initialize weights and compile the forward pass once."""
+        super().__init__(
+            weights,
+            mx,
+            source_arithmetic=source_arithmetic,
+            native_kernels=native_kernels,
+            prepack=prepack,
+        )
+        self._compiled_forward = mx.compile(self._forward)
 
-        Padding positions (id 0) are masked out of attention; the vector is the
-        projected first-token (CLS) state. ``L`` must not exceed the position-embedding
-        table (256 for BiomedCLIP).
-        """
+    def _forward(self, token_ids: Array) -> Array:
+        """Graph-pure BiomedCLIP forward pass over token ids."""
         mx = self.mx
         prefix = "transformer.embeddings"
         x = self.weights[prefix + ".word_embeddings.weight"][token_ids]
@@ -912,3 +1148,12 @@ class BiomedTextEncoder(SourceLayers):
                 x + self.dense(h, key + ".output.dense"), key + ".output.LayerNorm", eps=1e-12
             )
         return self.dense(self.gelu(self.dense(x[:, 0], "proj.0")), "proj.2")
+
+    def __call__(self, token_ids: Array) -> Array:
+        """Embed token id sequences ``(N, L)`` as vectors ``(N, D_ctx)``.
+
+        Padding positions (id 0) are masked out of attention; the vector is the
+        projected first-token (CLS) state. ``L`` must not exceed the position-embedding
+        table (256 for BiomedCLIP).
+        """
+        return self._compiled_forward(token_ids)

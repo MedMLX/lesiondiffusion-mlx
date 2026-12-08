@@ -57,8 +57,10 @@ class Dpmpp2mSampler:
                 h = log_snr[index + 1] - log_snr[index]
                 ratio = sigma[index + 1] / sigma[index]
                 clean = -alpha[index + 1] * mx.expm1(-h)
+                denom = log_snr[index] - log_snr[index - 1]
+                safe_denom = mx.where(denom == 0, one, denom)
                 history = (
-                    zero if index == 0 else 0.5 * clean * h / (log_snr[index] - log_snr[index - 1])
+                    zero if index == 0 else mx.where(denom == 0, zero, 0.5 * clean * h / safe_denom)
                 )
             coefficients.append(mx.stack([alpha[index], sigma[index], ratio, clean, history]))
         self.coefficients = tuple(coefficients)

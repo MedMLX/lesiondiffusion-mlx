@@ -14,9 +14,9 @@ from weakref import WeakSet, finalize
 import numpy as np
 from medmlx_core.errors import InvalidInputError, ModelExecutionError
 from medmlx_core.group_norm import group_norm_affine
+from medmlx_core.nax_conv import nax_conv3d
 from medmlx_core.ops import group_norm_ncdhw
 
-from lesiondiffusion_mlx._nax_conv import nax_conv3d
 from lesiondiffusion_mlx._source_half import group_norm_half
 from lesiondiffusion_mlx.mlx_model import VqAutoencoder, vq_decode_layers, vq_encode_layers
 
@@ -151,21 +151,44 @@ class SlabVqAutoencoder(VqAutoencoder):
             if packed is not None:
                 # These VQ convolutions have padding one and a learned bias.
                 return self._evaluated(nax_conv3d(
-                    x, packed, self.weights[key + ".bias"], affine=affine, silu=True,
-                    residual=residual, mx=self.mx,
+                    x, packed, self.weights[key + ".bias"], layout="ncdhw", affine=affine,
+                    silu=True, residual=residual, mx=self.mx,
                 ))
-            spatial = math.prod(x.shape[2:])
-            channels = int(x.shape[1])
-            x = _apply_kernel(self.mx)(
-                inputs=[x, affine],
-                template=[("T", x.dtype), ("SPATIAL", spatial)],
-                grid=(spatial // 4 if spatial % 4 == 0 else spatial, channels, 1),
-                threadgroup=(256, 1, 1),
-                output_shapes=[tuple(x.shape)],
-                output_dtypes=[x.dtype],
-            )[0]
-        y = self.conv(x, key, padding=padding)
-        return y if residual is None else self._evaluated(residual + y)
+        packed = self._packed_weight(key)
+        spatial = math.prod(x.shape[2:])
+        channels = int(x.shape[1])
+
+        def slab_step(
+            inp: Array, aff: Array | None, p: Array | None, res: Array | None
+        ) -> Array:
+            if aff is not None:
+                inp = _apply_kernel(self.mx)(
+                    inputs=[inp, aff],
+                    template=[("T", inp.dtype), ("SPATIAL", spatial)],
+                    grid=(spatial // 4 if spatial % 4 == 0 else spatial, channels, 1),
+                    threadgroup=(256, 1, 1),
+                    output_shapes=[tuple(inp.shape)],
+                    output_dtypes=[inp.dtype],
+                )[0]
+            y = self._conv_op(inp, key, padding=padding, packed=p)
+            return y if res is None else res + y
+
+        if not self._nax_uses_single_slab(x, key, packed, padding=padding):
+            return self._evaluated(slab_step(x, affine, packed, residual))
+        compiled = self._compile_block(
+            (
+                "slab_conv",
+                key,
+                padding,
+                tuple(x.shape),
+                x.dtype,
+                affine is not None,
+                packed is not None,
+                residual is not None,
+            ),
+            slab_step,
+        )
+        return self._evaluated(compiled(x, affine, packed, residual))
 
 
 class _SlabLayers:

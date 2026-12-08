@@ -18,10 +18,11 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 import numpy as np
+from medmlx_core.volumes import read_volume
+from numpy.typing import NDArray
 from scipy import ndimage
 
 from lesiondiffusion_mlx._arrays import BoolArray, FloatArray
-from lesiondiffusion_mlx._nifti import SpatialAffine, nib
 from lesiondiffusion_mlx._schedules import dpm_solver_timesteps, lesion_diffusion_timesteps
 from lesiondiffusion_mlx.medmlx import DECODER_REACH_VOXELS, RunResult
 
@@ -73,7 +74,7 @@ def lesion_neighbor_rms(image: FloatArray, mask: BoolArray) -> float:
 def compare_masks(
     expected_mask: BoolArray,
     actual_mask: BoolArray,
-    affine: SpatialAffine,
+    affine: NDArray[np.float64],
     spacing: tuple[float, ...],
 ) -> dict[str, object]:
     """Compare non-empty lesions on one grid using 6-connected voxel boundaries."""
@@ -114,18 +115,18 @@ def compare_outputs(reference: Path, candidate: Path, original: Path) -> dict[st
     Distant anatomy is tested outside the decoder's cubic lesion neighborhood,
     where lesion output promises bitwise equality to the input cast to float32.
     """
-    source_image = nib.load(original)
-    before = np.asarray(source_image.dataobj, dtype=np.float32)
-    expected_image = nib.load(reference / "synthetic_ct.nii.gz")
-    actual_image = nib.load(candidate / "synthetic_ct.nii.gz")
-    expected = np.asarray(expected_image.dataobj, dtype=np.float32)
-    actual = np.asarray(actual_image.dataobj, dtype=np.float32)
-    expected_mask_image = nib.load(reference / "lesion_mask.nii.gz")
-    actual_mask_image = nib.load(candidate / "lesion_mask.nii.gz")
-    expected_mask = np.asarray(expected_mask_image.dataobj, dtype=np.uint8) > 0
-    actual_mask = np.asarray(actual_mask_image.dataobj, dtype=np.uint8) > 0
+    source_image = read_volume(original, dtype=np.float32)
+    before = source_image.data
+    expected_image = read_volume(reference / "synthetic_ct.nii.gz", dtype=np.float32)
+    actual_image = read_volume(candidate / "synthetic_ct.nii.gz", dtype=np.float32)
+    expected = expected_image.data
+    actual = actual_image.data
+    expected_mask_image = read_volume(reference / "lesion_mask.nii.gz", dtype=None)
+    actual_mask_image = read_volume(candidate / "lesion_mask.nii.gz", dtype=None)
+    expected_mask = np.asarray(expected_mask_image.data, dtype=np.uint8) > 0
+    actual_mask = np.asarray(actual_mask_image.data, dtype=np.uint8) > 0
     for volume in (expected_image, actual_image, expected_mask_image, actual_mask_image):
-        if volume.shape != source_image.shape or not np.allclose(
+        if volume.data.shape != source_image.data.shape or not np.allclose(
             volume.affine, source_image.affine, rtol=0.0, atol=1e-6
         ):
             raise ValueError("Step comparisons require output and input on the same RAS grid")
@@ -133,7 +134,7 @@ def compare_outputs(reference: Path, candidate: Path, original: Path) -> dict[st
         raise ValueError("Step comparisons require finite CT volumes")
     if not np.any(expected_mask) or not np.any(actual_mask):
         raise ValueError("Step comparisons require non-empty lesions")
-    spacing = tuple(float(v) for v in source_image.header.get_zooms()[:3])
+    spacing = source_image.zooms
     affine = source_image.affine
     reached = ndimage.maximum_filter(
         actual_mask, size=2 * DECODER_REACH_VOXELS + 1, mode="constant"

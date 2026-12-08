@@ -178,7 +178,7 @@ requires-dist = [
     { name = "einops", marker = "extra == 'dev'", specifier = ">=0.8.1,<0.9" },
     { name = "einops", marker = "extra == 'reference'", specifier = "==0.8.2" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.100,<7" },
-    { name = "medmlx-core", extras = ["nifti"], specifier = ">=0.3.2,<0.4" },
+    { name = "medmlx-core", extras = ["nifti"], editable = "../../../medmlx/packages/core" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.32.5" },
     { name = "nibabel", specifier = ">=5.3,<6" },
     { name = "numpy", specifier = ">=2.2,<3" },
@@ -198,13 +198,14 @@ provides-extras = ["dev", "reference"]
 
 [[package]]
 name = "medmlx-core"
-version = "0.3.3"
+version = "0.3.6"
 source = { editable = "../../../medmlx/packages/core" }
 dependencies = [
     { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "mlx" },
     { name = "numpy" },
+    { name = "packaging" },
 ]
 
 [package.optional-dependencies]
@@ -223,14 +224,17 @@ requires-dist = [
     { name = "nibabel", marker = "extra == 'nifti'", specifier = ">=5.4.2,<6" },
     { name = "numpy", specifier = ">=2.0,<3" },
     { name = "numpy", marker = "extra == 'dev'", specifier = ">=2.2,<3" },
+    { name = "packaging", specifier = ">=24" },
     { name = "pillow", marker = "extra == 'dev'", specifier = ">=13,<14" },
     { name = "pyright", marker = "extra == 'dev'", specifier = "==1.1.414" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.4,<10" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.13,<1" },
+    { name = "scipy", marker = "extra == 'dev'", specifier = ">=1.14,<2" },
+    { name = "scipy", marker = "extra == 'postprocess'", specifier = ">=1.14,<2" },
     { name = "torch", marker = "extra == 'conversion'", specifier = ">=2.6,<3" },
     { name = "torch", marker = "extra == 'dev'", specifier = "==2.14.1" },
 ]
-provides-extras = ["conversion", "nifti", "dev"]
+provides-extras = ["conversion", "nifti", "postprocess", "dev"]
 
 [[package]]
 name = "medmlx-lesioncontrol"
@@ -339,6 +343,7 @@ provides-extras = ["lbp", "viz"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "hypothesis", specifier = ">=6.140,<7" },
     { name = "matplotlib", specifier = "==3.11.2" },
     { name = "pyright", specifier = "==1.1.414" },
     { name = "pytest", specifier = "==9.1.1" },

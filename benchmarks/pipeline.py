@@ -67,7 +67,7 @@ def runtime_diagnostics(
     """Report configured native paths; dispatch tracing verifies their execution."""
     import mlx.core as mx
 
-    from lesiondiffusion_mlx._nax_conv import DISABLE_ENV, nax_available
+    from lesiondiffusion_mlx.mlx_model import NAX_DISABLE_ENV, nax_available
 
     available = nax_available(cast("MlxRuntime", mx))
     conditioned = inference_mode == "conditioned"
@@ -84,7 +84,7 @@ def runtime_diagnostics(
         "environment": {
             name: os.environ.get(name)
             for name in (
-                DISABLE_ENV,
+                NAX_DISABLE_ENV,
                 "MLX_DISABLE_COMPILE",
                 "MLX_ENABLE_TF32",
                 "MTL_CAPTURE_ENABLED",

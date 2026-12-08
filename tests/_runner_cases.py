@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 import numpy as np
+from medmlx_core.volumes import read_volume
 
 from lesiondiffusion_mlx._arrays import NumericArray
-from lesiondiffusion_mlx._nifti import nib
 
 
 class RunArguments(TypedDict):
@@ -65,11 +65,15 @@ def ras_affine(origin: tuple[float, float, float] = (-12.0, -12.0, -10.0)) -> Nu
 def liver_source() -> NumericArray:
     """Read the HCC-TACE liver annotation after checking its CT source grid."""
     root = Path.home() / ".cache/medmlx/test-data"
-    ct = nib.load(os.environ.get("MEDMLX_TEST_CT", str(root / "hcc_063_ct.nii.gz")))
-    mask = nib.load(os.environ.get("MEDMLX_TEST_MASK", str(root / "hcc_063_liver.nii.gz")))
-    if ct.shape != mask.shape or not np.allclose(ct.affine, mask.affine, rtol=0, atol=1e-5):
+    ct = read_volume(os.environ.get("MEDMLX_TEST_CT", str(root / "hcc_063_ct.nii.gz")), dtype=None)
+    mask = read_volume(
+        os.environ.get("MEDMLX_TEST_MASK", str(root / "hcc_063_liver.nii.gz")), dtype=None
+    )
+    if ct.data.shape != mask.data.shape or not np.allclose(
+        ct.affine, mask.affine, rtol=0, atol=1e-5
+    ):
         raise ValueError("HCC-TACE CT and liver mask grids differ")
-    values = np.asarray(mask.dataobj, dtype=np.uint8)
+    values = np.asarray(mask.data, dtype=np.uint8)
     if not np.any(values) or not np.isin(values, (0, 1)).all():
         raise ValueError("Expected a nonempty binary liver mask")
     return cast(NumericArray, values)
@@ -93,13 +97,19 @@ def organ_shape(name: str) -> NumericArray:
 def real_scan_data() -> tuple[NumericArray, NumericArray, NumericArray]:
     """Return aligned CT, inclusive liver and tumor crops from HCC-TACE HCC_063."""
     root = Path.home() / ".cache/medmlx/test-data"
-    image = nib.load(os.environ.get("MEDMLX_TEST_CT", str(root / "hcc_063_ct.nii.gz")))
-    tumor = nib.load(os.environ.get("MEDMLX_TEST_TUMOR", str(root / "hcc_063_tumor.nii.gz")))
-    if image.shape != tumor.shape or not np.allclose(image.affine, tumor.affine, rtol=0, atol=1e-5):
+    image = read_volume(
+        os.environ.get("MEDMLX_TEST_CT", str(root / "hcc_063_ct.nii.gz")), dtype=None
+    )
+    tumor = read_volume(
+        os.environ.get("MEDMLX_TEST_TUMOR", str(root / "hcc_063_tumor.nii.gz")), dtype=None
+    )
+    if image.data.shape != tumor.data.shape or not np.allclose(
+        image.affine, tumor.affine, rtol=0, atol=1e-5
+    ):
         raise ValueError("HCC-TACE CT and tumor mask grids differ")
     region = np.s_[85:109, 250:274, 55:75]
-    ct = cast(NumericArray, np.asarray(image.dataobj, dtype=np.float32)[region])
-    lesion = cast(NumericArray, np.asarray(tumor.dataobj, dtype=np.uint8)[region])
+    ct = cast(NumericArray, np.asarray(image.data, dtype=np.float32)[region])
+    lesion = cast(NumericArray, np.asarray(tumor.data, dtype=np.uint8)[region])
     if ct.shape != CT_SHAPE or not np.any(lesion) or not np.isin(lesion, (0, 1)).all():
         raise ValueError("Invalid HCC-TACE CT or tumor crop")
     # HCC-TACE stores tumor and liver as separate labels. Include tumor voxels

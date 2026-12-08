@@ -61,9 +61,13 @@ def baseline_execution() -> Generator[None]:
     original_vq = medmlx.VqAutoencoder
     original_flash_eligible = mlx_model.flash_eligible
 
-    def flash_eligible(q: Array, k: Array, heads: int, mx: MlxRuntime) -> bool:
+    def flash_eligible(
+        q: Array, k: Array, heads: int, mx: MlxRuntime, *, disable_env: str | None = None
+    ) -> bool:
         # Before the FP16 specialization, half-precision heads used padded MLX SDPA.
-        return q.dtype == mx.float32 and original_flash_eligible(q, k, heads, mx)
+        return q.dtype == mx.float32 and original_flash_eligible(
+            q, k, heads, mx, disable_env=disable_env
+        )
 
     def prepare_denoiser(self: LdmUnet, context: Array | None) -> Callable[[Array, Array], Array]:
         # Keep context a dynamic compiled-function input as it was in the baseline;

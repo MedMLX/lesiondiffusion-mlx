@@ -15,13 +15,12 @@ import pytest
 import safetensors.numpy as safe_numpy
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecutionError
 from medmlx_core.outputs import validate_outputs
+from medmlx_core.volumes import read_volume, write_volume
 
 from lesiondiffusion_mlx import medmlx
 from lesiondiffusion_mlx._arrays import BoolArray, FloatArray, HostArray, NumericArray
-from lesiondiffusion_mlx._nax_conv import nax_available
-from lesiondiffusion_mlx._nifti import nib
 from lesiondiffusion_mlx.medmlx import run
-from lesiondiffusion_mlx.mlx_model import UnetConfig, VqAutoencoder
+from lesiondiffusion_mlx.mlx_model import UnetConfig, VqAutoencoder, nax_available
 from lesiondiffusion_mlx.mlx_sampling import DdimSampler
 from tests import _runner_cases as cases
 from tests._fixture_models import text_weights, unet_weights, vq_weights
@@ -83,7 +82,7 @@ def test_lesion_output_cancels_reconstruction_offset_and_keeps_distant_input(rea
     shape = tuple(size + 2 * shift for size in (24, 20, 18))
     default = Path.home() / ".cache" / "medmlx" / "test-data" / "hcc_063_ct.nii.gz"
     source = os.environ.get("MEDMLX_TEST_CT", str(default))
-    data = np.asarray(nib.load(source).dataobj, dtype=np.float32)
+    data = read_volume(source, dtype=np.float32).data
     start = (224 - shift, 330 - shift, 30 - shift)
     original = data[
         start[0] : start[0] + shape[0],
@@ -224,8 +223,8 @@ def scan(tmp_path: Path) -> tuple[Path, Path]:
     ct = tmp_path / "ct.nii.gz"
     organ = tmp_path / "liver.nii.gz"
     image, mask, _ = cases.real_scan_data()
-    nib.save(nib.Nifti1Image(image, affine), ct)
-    nib.save(nib.Nifti1Image(mask, affine), organ)
+    write_volume(ct, image, np.asarray(affine, dtype=np.float64), dtype=np.float32)
+    write_volume(organ, mask, np.asarray(affine, dtype=np.float64), dtype=np.uint8)
     return ct, organ
 
 
@@ -453,7 +452,7 @@ def test_run_matches_upstream_end_to_end(
 
     result = run(**_arguments(scan, output, tiny_weights))
     assert victim.read_bytes() == b"original"
-    images = {role: nib.load(path) for role, path in result["outputs"].items()}
+    images = {role: read_volume(path, dtype=None) for role, path in result["outputs"].items()}
     assert set(images) == {"image", "mask", "organ_mask"}
     checked = validate_outputs(result)
     assert {role: entry["kind"] for role, entry in checked.artifacts.items()} == {
@@ -461,18 +460,18 @@ def test_run_matches_upstream_end_to_end(
         "mask": "label_map",
         "organ_mask": "label_map",
     }
-    source = nib.load(scan[0])
+    source = read_volume(scan[0], dtype=None)
     for image in images.values():
-        assert image.shape == source.shape
+        assert image.data.shape == source.data.shape
         assert np.array_equal(image.affine, source.affine)
-    actual = cast(NumericArray, np.asanyarray(images["image"].dataobj))
+    actual = cast(NumericArray, images["image"].data)
     # Fixed upstream quantized input isolates native VQ decoding and HU writing.
     # The decoder's 0.002 normalized absolute bound maps to at most 8 HU.
     # Native generation is exercised separately below: nearest-code switches make
     # a uniform HU bound invalid for independently computed latents.
     np.testing.assert_allclose(actual, cast(NumericArray, fixture["output"]), atol=8, rtol=0)
-    assert np.array_equal(np.asanyarray(images["mask"].dataobj), fixture["lesion"])
-    assert np.array_equal(np.asanyarray(images["organ_mask"].dataobj), cases.real_scan_data()[1])
+    assert np.array_equal(images["mask"].data, fixture["lesion"])
+    assert np.array_equal(images["organ_mask"].data, cases.real_scan_data()[1])
 
 
 @pytest.mark.parametrize("preexisting", ["none", "files", "symlink"])
@@ -509,14 +508,19 @@ def test_output_publication_restores_all_roles_after_move_failure(
         outputs["image"].unlink()
         outputs["image"].symlink_to(victim)
 
-    replace = Path.replace
+    replace = os.replace
 
-    def fail_second_move(source: Path, destination: Path) -> Path:
-        if destination == outputs["mask"] and source.parent.name.startswith(".lesiondiffusion-"):
+    def fail_second_move(
+        source: str | os.PathLike[str], destination: str | os.PathLike[str]
+    ) -> None:
+        if (
+            Path(destination) == outputs["mask"]
+            and Path(source).parent.name.startswith(".medmlx-staging-")
+        ):
             raise OSError("injected final move failure")
-        return replace(source, destination)
+        replace(source, destination)
 
-    monkeypatch.setattr(Path, "replace", fail_second_move)
+    monkeypatch.setattr(os, "replace", fail_second_move)
     with pytest.raises(OSError, match="injected final move failure"):
         medmlx.materialize_arrays(
             outputs=outputs, geometry=geometry, image_data=image, lesion_data=lesion
@@ -556,7 +560,7 @@ def test_native_generation_is_finite_and_repeats_its_seed(
             )
         )
         images = {
-            role: cast(NumericArray, np.asanyarray(nib.load(path).dataobj))
+            role: cast(NumericArray, read_volume(path, dtype=None).data)
             for role, path in result["outputs"].items()
         }
         return images, result["details"]
@@ -608,10 +612,10 @@ def test_slab_vq_preserves_full_reconstruction_and_lesion_output(
     )
     assert reference["outputs"].keys() == slab["outputs"].keys()
     for role, baseline_path in reference["outputs"].items():
-        baseline = nib.load(baseline_path)
-        actual = nib.load(slab["outputs"][role])
-        expected = cast(NumericArray, np.asanyarray(baseline.dataobj))
-        values = cast(NumericArray, np.asanyarray(actual.dataobj))
+        baseline = read_volume(baseline_path, dtype=None)
+        actual = read_volume(slab["outputs"][role], dtype=None)
+        expected = cast(NumericArray, baseline.data)
+        values = cast(NumericArray, actual.data)
         np.testing.assert_array_equal(actual.affine, baseline.affine)
         if role in {"image", "raw_image"}:
             np.testing.assert_allclose(values, expected, atol=0.01, rtol=0)
@@ -657,7 +661,7 @@ def test_loaded_model_draws_match_one_shot_draws_and_rng(
         pytest.skip("Scaled FP16 decoder requires NAX")
     _, _, lesion = cases.real_scan_data()
     lesion_path = tmp_path / "lesion.nii.gz"
-    nib.save(nib.Nifti1Image(lesion, nib.load(scan[0]).affine), lesion_path)
+    write_volume(lesion_path, lesion, read_volume(scan[0], dtype=None).affine, dtype=np.uint8)
     weights = tiny_weights if inference_mode == "source" else conditioned_weights
 
     def draw(output: str, seed: int = 11, density: str = "hypodense lesion") -> _Draw:
@@ -689,8 +693,8 @@ def test_loaded_model_draws_match_one_shot_draws_and_rng(
             np.testing.assert_array_equal(random[0], random[1])
             for role, path in results[0]["outputs"].items():
                 np.testing.assert_array_equal(
-                    np.asanyarray(nib.load(path).dataobj),
-                    np.asanyarray(nib.load(results[1]["outputs"][role]).dataobj),
+                    read_volume(path, dtype=None).data,
+                    read_volume(results[1]["outputs"][role], dtype=None).data,
                 )
             stage = results[1]["details"]["stages"]["linet"]
             assert stage["prepared_encoder_reused"] is (index > 0)
@@ -751,7 +755,7 @@ def test_mask_draws_match_one_shot_masks(
         inference_mode=inference_mode,
     )
     for mask, result in zip(masks, (first, second, first), strict=True):
-        written = np.asanyarray(nib.load(result["outputs"]["mask"]).dataobj)
+        written = read_volume(result["outputs"]["mask"], dtype=None).data
         np.testing.assert_array_equal(mask, written == 1)
 
 
@@ -802,7 +806,7 @@ def test_dpm_solver_runs_both_conditioned_stages_with_exact_call_counts(
         "float16" if decoder_mode == "scaled_fp16" else "float32"
     )
     for path in result["outputs"].values():
-        values = cast(NumericArray, np.asanyarray(nib.load(path).dataobj))
+        values = cast(NumericArray, read_volume(path, dtype=None).data)
         assert np.isfinite(values).all()
 
 
@@ -1017,7 +1021,7 @@ def test_run_preset_fast_executes_dpmpp_with_stage_steps(
     if with_mask:
         _, _, lesion = cases.real_scan_data()
         lesion_path = tmp_path / "lesion.nii.gz"
-        nib.save(nib.Nifti1Image(lesion, nib.load(scan[0]).affine), lesion_path)
+        write_volume(lesion_path, lesion, read_volume(scan[0], dtype=None).affine, dtype=np.uint8)
         arguments["bbox_size_mm"] = None
         result = run(**arguments, lesion_mask_path=lesion_path)
     else:

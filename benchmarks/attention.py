@@ -62,7 +62,7 @@ def _host_inputs() -> tuple[
 
 def _attention(q: Array, k: Array, v: Array, *, heads: int, native: bool, mx: MlxRuntime) -> Array:
     """Use production direct-half attention or the prior padded fused MLX operation."""
-    from lesiondiffusion_mlx._attention import flash_attention
+    from medmlx_core.flash_attention import flash_attention
 
     if native:
         return flash_attention(q, k, v, heads=heads, scale=32**-0.5, mx=mx)
@@ -81,9 +81,8 @@ def _attention(q: Array, k: Array, v: Array, *, heads: int, native: bool, mx: Ml
 
 def attention_case() -> dict[str, object]:
     """Prepare evaluated inputs and one compiled attention operation outside timing."""
+    from medmlx_core.flash_attention import flash_eligible
     from medmlx_core.runtime import import_mlx
-
-    from lesiondiffusion_mlx._attention import flash_eligible
 
     mx = cast("MlxRuntime", import_mlx())
     native = _variant()
@@ -125,9 +124,8 @@ def parity_attention(
     native: bool = True,
 ) -> npt.NDArray[np.float32]:
     """Evaluate one attention implementation for comparison at the existing half bound."""
+    from medmlx_core.flash_attention import flash_eligible
     from medmlx_core.runtime import import_mlx
-
-    from lesiondiffusion_mlx._attention import flash_eligible
 
     mx = cast("MlxRuntime", import_mlx())
     array = mx.array
@@ -150,8 +148,10 @@ def _padded_half_attention() -> Generator[None]:
 
     original = mlx_model.flash_eligible
 
-    def eligible(q: Array, k: Array, heads: int, mx: MlxRuntime) -> bool:
-        return q.dtype != mx.float16 and original(q, k, heads, mx)
+    def eligible(
+        q: Array, k: Array, heads: int, mx: MlxRuntime, *, disable_env: str | None = None
+    ) -> bool:
+        return q.dtype != mx.float16 and original(q, k, heads, mx, disable_env=disable_env)
 
     mlx_model.flash_eligible = eligible
     try:
@@ -164,9 +164,8 @@ def _denoiser(
     weights_path: Path, context: Array, *, native: bool, mx: MlxRuntime
 ) -> Callable[[Array, Array], Array]:
     """Load one conditioned LINet and bind evaluated text projections before timing."""
-    from lesiondiffusion_mlx._nax_conv import nax_available
     from lesiondiffusion_mlx.medmlx import load_stage
-    from lesiondiffusion_mlx.mlx_model import LINET_CONFIG, LdmUnet
+    from lesiondiffusion_mlx.mlx_model import LINET_CONFIG, LdmUnet, nax_available
 
     if native and not nax_available(mx):
         raise RuntimeError("Native half attention requires enabled NAX on this host")

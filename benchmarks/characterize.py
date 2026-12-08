@@ -14,42 +14,45 @@ from tempfile import TemporaryDirectory
 from typing import cast
 
 import numpy as np
+from medmlx_core.transforms import axis_codes
+from medmlx_core.volumes import StoredScalar, Volume, read_volume, write_like, write_volume
 from reduced_steps import compare_outputs, hu_distribution, lesion_neighbor_rms
 from scipy import ndimage
 
 from lesiondiffusion_mlx import medmlx
 from lesiondiffusion_mlx._arrays import BoolArray, FloatArray, HostArray
-from lesiondiffusion_mlx._nifti import NiftiImage, nib
 
 
-def _metadata(image: NiftiImage) -> dict[str, object]:
+def _metadata(image: Volume[StoredScalar]) -> dict[str, object]:
     """Describe the voxel grid and the coded spatial transforms."""
     return {
-        "shape": list(image.shape),
+        "shape": list(image.data.shape),
         "affine": image.affine.tolist(),
-        "spacing_mm": [float(value) for value in image.header.get_zooms()[:3]],
-        "orientation": list(nib.aff2axcodes(image.affine)),
-        "qform_code": image.get_qform(coded=True)[1],
-        "sform_code": image.get_sform(coded=True)[1],
-        "units": list(image.header.get_xyzt_units()),
+        "spacing_mm": list(image.zooms),
+        "orientation": list(axis_codes(image.affine)),
+        "qform_code": image.qform_code,
+        "sform_code": image.sform_code,
+        "units_code": int(image.header["xyzt_units"]),
     }
 
 
-def _load(path: Path, reference: NiftiImage | None = None) -> tuple[NiftiImage, FloatArray]:
+def _load(
+    path: Path, reference: Volume[StoredScalar] | None = None
+) -> tuple[Volume[StoredScalar], FloatArray]:
     """Load finite 3-D data and require the reference grid when supplied."""
-    image = nib.load(path)
-    values = cast(FloatArray, np.asarray(image.dataobj, dtype=np.float32))
+    image = read_volume(path, dtype=None)
+    values = cast(FloatArray, np.asarray(image.data, dtype=np.float32))
     if values.ndim != 3 or not np.isfinite(values).all():
         raise ValueError(f"Finite three-dimensional NIfTI required: {path}")
     if reference is not None and (
-        image.shape != reference.shape
+        image.data.shape != reference.data.shape
         or not np.allclose(image.affine, reference.affine, atol=1e-6, rtol=0)
     ):
         raise ValueError(f"NIfTI grid differs from the source: {path}")
     return image, values
 
 
-def _binary(path: Path, reference: NiftiImage) -> BoolArray:
+def _binary(path: Path, reference: Volume[StoredScalar]) -> BoolArray:
     """Load a non-empty mask whose foreground is exactly label 1."""
     _, values = _load(path, reference)
     if not np.all((values == 0) | (values == 1)) or not np.any(values == 1):
@@ -134,11 +137,14 @@ def characterize_methods(
     separately from organ/box containment and intensity characterization.
     """
     reference, before = _load(image_path)
-    if nib.aff2axcodes(reference.affine) != ("R", "A", "S"):
+    if axis_codes(reference.affine) != "RAS":
         raise ValueError("Characterization requires the prepared RAS grid")
     organ = _binary(organ_path, reference)
     spacing = tuple(float(value) for value in reference.header.get_zooms()[:3])
-    box = np.asarray(medmlx.bbox_mask(reference.shape, bbox_center, bbox_size), dtype=np.uint8) > 0
+    box = (
+        np.asarray(medmlx.bbox_mask(reference.data.shape, bbox_center, bbox_size), dtype=np.uint8)
+        > 0
+    )
     box_world = reference.affine[:3, :3] @ np.asarray(bbox_center) + reference.affine[:3, 3]
     arrays: dict[str, FloatArray] = {}
     masks: dict[str, BoolArray] = {}
@@ -260,11 +266,11 @@ def prepare_amos_case(
     # even-padding policy. The only temporary input is the selected label mask.
     with TemporaryDirectory(prefix="amos-liver-prep-") as temporary:
         binary_path = Path(temporary) / "liver.nii.gz"
-        header = nib.Nifti1Header.from_header(label_image.header)
-        header.set_data_dtype(np.uint8)
-        nib.save(
-            nib.Nifti1Image((label_values == 6).astype(np.uint8), label_image.affine, header),
+        write_like(
             binary_path,
+            (label_values == 6).astype(np.uint8),
+            label_image,
+            dtype=np.uint8,
         )
         geometry = medmlx.prepare_geometry(
             source=image_path,
@@ -297,9 +303,7 @@ def prepare_amos_case(
         ("image", standardized_data[selection].astype(np.float32)),
         ("organ_mask", organ[selection].astype(np.uint8)),
     ):
-        header = nib.Nifti1Header.from_header(standardized_image.header)
-        header.set_data_dtype(values.dtype.type)
-        nib.save(nib.Nifti1Image(cast(HostArray, values), affine, header), paths[role])
+        write_volume(paths[role], cast(HostArray, values), affine, dtype=values.dtype.type)
     report = {
         "image": str(paths["image"].resolve()),
         "organ_mask": str(paths["organ_mask"].resolve()),
@@ -316,7 +320,7 @@ def prepare_amos_case(
         "crop_start": start.tolist(),
         "bbox_center_voxel": [80, 80, 64],
         "bbox_size_mm": [30, 30, 20],
-        "crop_geometry": _metadata(nib.load(paths["image"])),
+        "crop_geometry": _metadata(read_volume(paths["image"], dtype=None)),
     }
     (output / "preparation.json").write_text(json.dumps(report, indent=2) + "\n")
     return report

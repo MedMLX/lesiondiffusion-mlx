@@ -14,9 +14,9 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from medmlx_core.group_norm import group_norm_affine
+from medmlx_core.nax_conv import nax_conv3d
 
-from lesiondiffusion_mlx._nax_conv import nax_available, nax_conv3d
-from lesiondiffusion_mlx.mlx_model import VqAutoencoder
+from lesiondiffusion_mlx.mlx_model import VqAutoencoder, nax_available
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -62,6 +62,7 @@ class ScaledVqDecoder(VqAutoencoder):
                 x,
                 packed,
                 self.weights[key + ".bias"],
+                layout="ncdhw",
                 upsample=True,
                 output_scale=_SCALE,
                 mx=self.mx,
@@ -111,6 +112,7 @@ class ScaledVqDecoder(VqAutoencoder):
                 x,
                 packed,
                 bias,
+                layout="ncdhw",
                 affine=affine,
                 silu=True,
                 residual=residual,
