@@ -30,6 +30,7 @@ from medmlx_core.ops import (
     linear,
     silu,
 )
+from medmlx_core.small_channel_conv import small_channel_conv3d, small_channel_conv3d_eligible
 
 from lesiondiffusion_mlx._attention import flash_attention, flash_eligible
 from lesiondiffusion_mlx._nax_conv import (
@@ -193,6 +194,13 @@ class SourceLayers:
             if bias is not None:
                 output = output + bias[:, None]
             return mx.reshape(output, (batch, int(weight.shape[0]), *x.shape[2:]))
+        if (
+            not self.source_arithmetic
+            and small_channel_conv3d_eligible(
+                x, weight, layout="ncdhw", padding=padding, stride=stride
+            )
+        ):
+            return small_channel_conv3d(x, weight, bias, layout="ncdhw", mx=mx)
         return conv3d_ncdhw(
             x,
             weight,
