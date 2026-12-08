@@ -24,7 +24,7 @@ from lesiondiffusion_mlx.mlx_model import LINET_CONFIG, LdmUnet
 from lesioncontrol.backend import require_metal
 
 if TYPE_CHECKING:
-    from lesiondiffusion_mlx._typing import Mlx
+    from medmlx_core.typing import MlxRuntime
 
 
 class _Evaluator(Protocol):
@@ -79,7 +79,7 @@ class DifferentiableLINet(LdmUnet):
     def __init__(self, weights: Mapping[str, mx.array]):
         super().__init__(
             weights,
-            cast("Mlx", mx),
+            cast("MlxRuntime", mx),
             replace(LINET_CONFIG, skip_context=False),
             source_arithmetic=True,
             fused_attention=False,
@@ -103,7 +103,7 @@ def gradient_preflight(weights: Path, output: Path) -> dict[str, object]:
     """
     require_metal()
     mx.random.seed(614)
-    frozen = load_stage(weights, "linet", cast("Mlx", mx), dtype=mx.float32)
+    frozen = load_stage(weights, "linet", cast("MlxRuntime", mx), dtype=mx.float32)
     model = DifferentiableLINet(frozen)
     _evaluate(*frozen.values())
     adapter = RadiomicContextAdapter(token_count=7)

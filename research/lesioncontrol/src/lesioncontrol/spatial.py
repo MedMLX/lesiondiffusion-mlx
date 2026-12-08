@@ -37,16 +37,43 @@ def shape_values(mask: Mask, features: tuple[str, ...] = SHAPE_FEATURES) -> Vect
     return np.array([result.features[f"original_{key}"] for key in features], dtype=np.float64)
 
 
-def solidity(mask: Mask) -> float:
-    """Contour volume divided by the volume of its convex hull on the 1 mm grid.
+def section_solidity(mask: Mask) -> float:
+    """Contour volume divided by the summed convex hull areas of its axial sections.
 
-    The hull encloses whole voxels, so a convex contour scores one and a
-    branched or deeply indented contour scores lower.
+    Each hull encloses whole voxels of its section on the 1 mm grid. A contour
+    whose axial sections are convex scores one, however far those sections
+    shift from one to the next, and a notch in a section lowers the score.
     """
-    surface = np.argwhere(mask & ~ndimage.binary_erosion(mask))
-    corners = np.indices((2, 2, 2)).reshape(3, -1).T - 0.5
-    hull = ConvexHull((surface[:, None, :] + corners[None]).reshape(-1, 3))
-    return float(np.count_nonzero(mask) / hull.volume)
+    corners = np.indices((2, 2)).reshape(2, -1).T - 0.5
+    hulls = 0.0
+    for index in np.flatnonzero(mask.any(axis=(0, 1))):
+        section = mask[:, :, index]
+        edge = np.argwhere(section & ~ndimage.binary_erosion(section))
+        hulls += ConvexHull((edge[:, None, :] + corners[None]).reshape(-1, 2)).volume
+    return float(np.count_nonzero(mask) / hulls)
+
+
+def section_roundness(mask: Mask) -> float:
+    """Share of a contour's volume inside the ellipses fitted to its axial sections.
+
+    Each ellipse has the area, centroid and second moments of its section on
+    the 1 mm grid. A contour whose axial sections are ellipses scores one,
+    however those sections differ from one to the next. Straight sides,
+    corners, notches and lobes lower the score, where section solidity counts
+    a rectangle as convex.
+    """
+    inside = 0
+    for index in np.flatnonzero(mask.any(axis=(0, 1))):
+        points = np.argwhere(mask[:, :, index]).astype(np.float64)
+        offsets = points - points.mean(axis=0)
+        # A voxel's own extent adds 1/12 to each variance of the section it helps cover.
+        moments: Vector = offsets.T @ offsets / len(points) + np.eye(2) / 12.0
+        radius = ((offsets @ np.linalg.inv(moments)) * offsets).sum(axis=1)
+        # The ellipse with these moments and squared radius t has area pi t sqrt(det).
+        inside += np.count_nonzero(
+            radius <= len(points) / (np.pi * np.sqrt(np.linalg.det(moments)))
+        )
+    return float(inside / np.count_nonzero(mask))
 
 
 def _region(mask: Mask, margin: int) -> tuple[slice, ...]:
@@ -169,8 +196,10 @@ class SpatialTarget:
     surface, ``mean_shift_hu`` is the mean HU of the retained voxels minus that
     of the whole contour, and ``fine_to_liver`` is the robust sub-2 mm spread
     of the retained voxels divided by that of the 3–10 mm liver ring.
-    ``solidity`` is the contour volume over its convex hull volume and
-    ``max_diameter`` the largest distance across the contour surface in mm.
+    ``section_solidity`` is the contour volume over the summed convex hull
+    areas of its axial sections, ``max_diameter`` the largest distance
+    across the contour surface in mm and ``section_roundness`` the share of
+    the contour inside the ellipses fitted to its axial sections.
     """
 
     extent: tuple[int, int, int]
@@ -182,8 +211,9 @@ class SpatialTarget:
     liver_surface_fraction: float | None = None
     fine_to_liver: float | None = None
     mean_shift_hu: float = 0.0
-    solidity: float | None = None
+    section_solidity: float | None = None
     max_diameter: float | None = None
+    section_roundness: float | None = None
 
     @classmethod
     def measure(cls, image: FloatImage, mask: Mask, liver: Mask | None = None) -> SpatialTarget:
@@ -231,8 +261,9 @@ class SpatialTarget:
             contact,
             ratio,
             shift,
-            solidity(mask),
+            section_solidity(mask),
             diameter,
+            section_roundness(mask),
         )
 
     @classmethod
@@ -281,11 +312,11 @@ class SpatialTarget:
         shift = fields.get("mean_shift_hu", 0.0)
         if type(shift) not in (int, float) or not np.isfinite(float(cast(float, shift))):
             raise ValueError("The partial-volume mean shift must be finite HU")
-        hull = fields.get("solidity")
+        hull = fields.get("section_solidity")
         if hull is not None and (
             type(hull) not in (int, float) or not 0 < float(cast(float, hull)) <= 1
         ):
-            raise ValueError("Solidity must be positive and at most one")
+            raise ValueError("Section solidity must be positive and at most one")
         diameter = fields.get("max_diameter")
         if diameter is not None and (
             type(diameter) not in (int, float)
@@ -293,6 +324,11 @@ class SpatialTarget:
             or float(cast(float, diameter)) <= 0
         ):
             raise ValueError("The maximum diameter must be finite and positive")
+        roundness = fields.get("section_roundness")
+        if roundness is not None and (
+            type(roundness) not in (int, float) or not 0 < float(cast(float, roundness)) <= 1
+        ):
+            raise ValueError("Section roundness must be positive and at most one")
         return cls(
             cast(tuple[int, int, int], extents),
             (volume, sphericity, elongation, flatness),
@@ -305,6 +341,7 @@ class SpatialTarget:
             float(cast(float, shift)),
             None if hull is None else float(cast(float, hull)),
             None if diameter is None else float(cast(float, diameter)),
+            None if roundness is None else float(cast(float, roundness)),
         )
 
 

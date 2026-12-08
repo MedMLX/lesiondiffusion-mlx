@@ -7,7 +7,12 @@ from numpy.typing import NDArray
 from scipy import ndimage, signal
 
 from lesioncontrol.profile import Mask
-from lesioncontrol.spatial import MARGIN_MM, SURFACE_DISTANCE_MM, near_liver_surface
+from lesioncontrol.spatial import (
+    MARGIN_MM,
+    SURFACE_DISTANCE_MM,
+    near_liver_surface,
+    section_roundness,
+)
 
 # Share of a contour's voxels that may cross the liver surface and be removed.
 # Contours from the mask model that cross it do so by under 0.2% of their voxels.
@@ -67,18 +72,40 @@ def filled(mask: Mask) -> Mask:
     return result
 
 
-def rescaled(mask: Mask, voxels: int, elongation: float, flatness: float) -> Mask:
-    """Scale a contour along its principal axes to a requested volume and axis ratios.
+def _signed_distance(mask: Mask) -> NDArray[np.float64]:
+    """Distances to the voxel-face boundary of a mask, positive inside it."""
+    return np.where(
+        mask,
+        ndimage.distance_transform_edt(mask) - 0.5,
+        0.5 - ndimage.distance_transform_edt(~mask),
+    )
 
-    The mask model returns contours about 15% smaller than the requested
-    lesion on average, with axis ratios of their own. The contour is scaled
-    about its centroid along the principal axes of its voxel coordinates, so
-    that its minor-to-major and least-to-major axis ratios become
-    ``elongation`` and ``flatness``. Its signed distance field is resampled at
-    the scaled coordinates and thresholded at the level that leaves the
-    requested voxel count, which keeps the outline's irregularity. The result
-    can differ from the count by voxels tied at that level, and it reaches the
-    array face when the scaled contour does not fit.
+
+def rescaled(
+    mask: Mask, voxels: int, elongation: float, flatness: float, roundness: float
+) -> tuple[Mask, float]:
+    """Scale a contour to a requested volume and axis ratios and round its axial sections.
+
+    The mask model returns contours smaller than the requested lesion on
+    average, with axis ratios of their own. The contour is scaled about its
+    centroid along the principal axes of its voxel coordinates, so that its
+    minor-to-major and least-to-major axis ratios become ``elongation`` and
+    ``flatness``. Its signed distance field is resampled at the scaled
+    coordinates and thresholded at the level that leaves the requested voxel
+    count. The result can differ from the count by voxels tied at that level,
+    and it reaches the array face when the scaled contour does not fit.
+
+    The mask model confines a contour to its box, which leaves straight sides
+    and corners, and scaling a small contour up enlarges the steps of its
+    voxels. Where the scaled contour's `section_roundness` is below
+    ``roundness``, its distance field is averaged with that of the ellipsoid
+    that has the requested volume and axis ratios on the same axes. The
+    ellipsoid takes the smallest weight, found by bisection to 1/64, at which
+    the contour reaches ``roundness``, and the whole weight when no smaller
+    one does.
+
+    Returns the contour and the ellipsoid's weight, zero for a contour that
+    needed none.
     """
     count = int(np.count_nonzero(mask))
     if count == 0 or voxels < 1 or min(elongation, flatness) <= 0:
@@ -97,27 +124,50 @@ def rescaled(mask: Mask, voxels: int, elongation: float, flatness: float) -> Mas
     scale = ratio * (voxels / count / ratio.prod()) ** (1.0 / 3.0)
     # Each output voxel reads the input at center + inverse @ (x - center).
     inverse = axes @ np.diag(1.0 / scale) @ axes.T
+    # Semi-axes of the ellipsoid with the requested volume, in the order of the axes above.
+    major = (3.0 * voxels / (4.0 * np.pi * elongation * flatness)) ** (1.0 / 3.0)
+    semi = major * np.array([flatness, elongation, 1.0])
     # No voxel ends farther from the centroid than the largest scale carries the farthest one.
-    reach = max(float(scale.max()), 1.0) * float(np.linalg.norm(offsets, axis=1).max()) + 2.0
+    reach = max(float(scale.max()), 1.0) * float(np.linalg.norm(offsets, axis=1).max())
+    reach = max(reach, major) + 2.0
     region = tuple(
         slice(max(0, int(np.floor(c - reach))), min(n, int(np.ceil(c + reach)) + 1))
         for c, n in zip(center, mask.shape, strict=True)
     )
-    local = mask[region]
-    # Distances to the voxel-face boundary, positive inside the contour.
-    signed = np.where(
-        local,
-        ndimage.distance_transform_edt(local) - 0.5,
-        0.5 - ndimage.distance_transform_edt(~local),
-    )
     origin = center - np.array([axis.start for axis in region], dtype=np.float64)
     field = ndimage.affine_transform(
-        signed, inverse, offset=origin - inverse @ origin, order=1, mode="nearest"
+        _signed_distance(mask[region]),
+        inverse,
+        offset=origin - inverse @ origin,
+        order=1,
+        mode="nearest",
     )
-    kept = min(voxels, field.size)
-    result = np.zeros_like(mask)
-    result[region] = _largest(field >= np.partition(field.ravel(), -kept)[-kept])
-    return result
+
+    def contour(weight: float, ellipsoid: NDArray[np.float64] | None = None) -> Mask:
+        """Threshold the field, averaged with the ellipsoid's, at the requested voxel count."""
+        blend = field if ellipsoid is None else (1.0 - weight) * field + weight * ellipsoid
+        kept = min(voxels, blend.size)
+        result = np.zeros_like(mask)
+        result[region] = _largest(blend >= np.partition(blend.ravel(), -kept)[-kept])
+        return result
+
+    scaled = contour(0.0)
+    if section_roundness(scaled) >= roundness:
+        return scaled, 0.0
+    grid = np.moveaxis(np.indices(field.shape), 0, -1) - origin
+    whole = np.square(grid @ axes / semi).sum(axis=-1) <= 1.0
+    ellipsoid = _signed_distance(whole)
+    # The ellipsoid's own distances tie in shells, so the whole weight returns it as drawn.
+    low, high, rounded = 0.0, 1.0, np.zeros_like(mask)
+    rounded[region] = whole
+    for _ in range(6):
+        weight = (low + high) / 2.0
+        candidate = contour(weight, ellipsoid)
+        if section_roundness(candidate) >= roundness:
+            high, rounded = weight, candidate
+        else:
+            low = weight
+    return rounded, high
 
 
 def _count(field: Mask, kernel: Mask) -> NDArray[np.float64]:

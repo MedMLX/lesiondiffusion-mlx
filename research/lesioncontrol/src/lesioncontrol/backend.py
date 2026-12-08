@@ -25,8 +25,8 @@ from lesiondiffusion_mlx import medmlx
 from lesiondiffusion_mlx._dpm import Dpmpp2mSampler
 
 if TYPE_CHECKING:
-    from lesiondiffusion_mlx._typing import Mlx
     from lesiondiffusion_mlx.mlx_model import BiomedTextEncoder
+    from medmlx_core.typing import MlxRuntime
 
     from lesioncontrol.profile import PreparedHost
 
@@ -55,7 +55,7 @@ type _AttributeBuilder = Callable[
     [Mapping[str, object], medmlx.LesionDiffusionOptions], dict[str, object]
 ]
 type _AttributeEncoder = Callable[
-    [Mapping[str, object], "BiomedTextEncoder", Path, "Mlx"], mx.array
+    [Mapping[str, object], "BiomedTextEncoder", Path, "MlxRuntime"], mx.array
 ]
 
 
@@ -137,7 +137,7 @@ def generation_context(
         class EditingSampler(Dpmpp2mSampler):
             """Run a production DPM schedule suffix with empty initial history."""
 
-            def __init__(self, alphas_cumprod: mx.array, runtime: Mlx, steps: int):
+            def __init__(self, alphas_cumprod: mx.array, runtime: MlxRuntime, steps: int):
                 super().__init__(alphas_cumprod, runtime, steps)
                 begin = len(self.timesteps) - controls.retained_steps
                 self.timesteps = self.timesteps[begin:]
@@ -183,7 +183,7 @@ def generation_context(
             attributes: Mapping[str, object],
             model: BiomedTextEncoder,
             tokenizer_path: Path,
-            runtime: Mlx,
+            runtime: MlxRuntime,
         ) -> mx.array:
             context = original_encoder(attributes, model, tokenizer_path, runtime)
             assert conditioner is not None

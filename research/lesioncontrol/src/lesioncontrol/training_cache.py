@@ -34,7 +34,7 @@ from lesioncontrol.learned import CONTEXT_FIELDS
 from lesioncontrol.profile import build_profile, default_settings, save_profile
 
 if TYPE_CHECKING:
-    from lesiondiffusion_mlx._typing import Mlx
+    from medmlx_core.typing import MlxRuntime
 
 
 class PreparedCase(TypedDict):
@@ -149,7 +149,7 @@ def cache_training_data(
     cache is explicitly marked incomplete and is intended only for real-data CUDA
     preflight, never full adapter training.
     """
-    runtime = cast("Mlx", mx)
+    runtime = cast("MlxRuntime", mx)
     payload = cast(dict[str, object], json.loads(manifest_path.read_text()))
     if payload["schema"] != "lesioncontrol.real_hcc_training_data.v1":
         raise ValueError("Unsupported prepared HCC training manifest")

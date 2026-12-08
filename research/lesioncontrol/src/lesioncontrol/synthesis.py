@@ -41,14 +41,21 @@ from lesioncontrol.spatial import (
     SpatialTarget,
     calibrate_appearance,
     liver_surface_fraction,
+    section_roundness,
+    section_solidity,
     shape_values,
-    solidity,
 )
 
 # LMNet steps for a proposal. Across 15 reference and donor pairs, the contour
 # selected from 12-step proposals matched its reference as closely as the one
 # selected from 25-step proposals, in half the sampling time.
 PROPOSAL_STEPS = 12
+# LMNet's shape text for a proposal, from upstream's report vocabulary; the
+# runtime's default is "irregular". Across 20 reference and donor assignments
+# and 239 proposals from the same seeds, round-like contours had a median
+# section roundness of 0.92 against 0.87, filled 0.89 of their axial hulls
+# against 0.82 and held 1.00 of the requested volume against 0.84.
+PROPOSAL_SHAPE = "round-like"
 
 
 class _WritableImage(Protocol):
@@ -59,19 +66,31 @@ def _write_mask(mask: Mask, affine: Affine, path: Path) -> None:
     cast(_WritableImage, nib.Nifti1Image(mask.astype(np.uint8), affine)).to_filename(str(path))
 
 
-def _selection_targets(target: SpatialTarget) -> dict[str, float]:
-    """Return the reference values that rank a proposal.
+def _selection_targets(target: SpatialTarget) -> tuple[dict[str, float], float]:
+    """Return the reference values that rank a proposal, and the reference's section roundness.
 
-    Scaling sets a proposal's volume, elongation and flatness, so proposals
-    are ranked by what it leaves free: sphericity and, when the reference was
-    profiled with them, maximum diameter and solidity.
+    Scaling sets a proposal's volume, elongation and flatness and rounds its
+    axial sections to the reference's roundness. Proposals are ranked by
+    maximum diameter and by how much of their convex hulls their axial
+    sections fill, the plane in which expert outlines are drawn. Sphericity
+    and the solidity of the 3D hull do not rank them: the steps between the
+    sections of an expert mask lower both, and a contour that is smooth
+    between sections reaches those values only through notches in its axial
+    outline. Across 11 HCC references the masks filled a median 0.91 of their
+    axial hulls, and the proposals closest to them in sphericity, diameter and
+    3D solidity filled 0.79.
     """
-    wanted = {"sphericity": target.shape[1]}
-    if target.max_diameter is not None:
-        wanted["max_diameter"] = target.max_diameter
-    if target.solidity is not None:
-        wanted["solidity"] = target.solidity
-    return wanted
+    if (
+        target.max_diameter is None
+        or target.section_solidity is None
+        or target.section_roundness is None
+    ):
+        raise ValueError(
+            "Spatial synthesis requires a profile with maximum diameter, section solidity "
+            "and section roundness"
+        )
+    ranked = {"max_diameter": target.max_diameter, "section_solidity": target.section_solidity}
+    return ranked, target.section_roundness
 
 
 def synthesize(
@@ -96,14 +115,16 @@ def synthesize(
     """Select a generated contour by its shape measurements and calibrate its CT.
 
     The profile supplies scalar targets only. Without a placement mask, LMNet
-    draws 12 contour proposals by default, each with its own seed, and LINet
-    does not run on them. LMNet runs 12 diffusion steps for a proposal unless
-    ``proposal_steps`` sets another count; LINet runs ``steps``.
+    draws 12 round-like contour proposals by default, each with its own seed,
+    and LINet does not run on them. LMNet runs 12 diffusion steps for a
+    proposal unless ``proposal_steps`` sets another count; LINet runs ``steps``.
     Holes that a contour's axial sections enclose are filled, before and after
     each contour is scaled along its principal axes to the reference volume,
-    elongation and flatness, then scored by the mean Canberra distance over
-    sphericity, maximum diameter and solidity. A supplied outline runs LINet
-    once and is used as given.
+    elongation and flatness and rounded toward the ellipsoid with those
+    measurements until its axial sections are as round as the reference's. It
+    is then scored by the mean Canberra distance over maximum diameter and the
+    solidity of its axial sections. A supplied outline runs LINet once and is
+    used as given.
 
     The closest shape that fits is placed. Automatic placement may translate
     it to the nearest liver site that holds it. A specified center fixes the
@@ -117,6 +138,7 @@ def synthesize(
     Every proposal's mask accompanies the final CT and mask.
     """
     target = SpatialTarget.from_record(profile.metadata.get("spatial_v1"))
+    wanted, roundness = _selection_targets(target)
     if match_liver_surface and (
         center is not None or placement_mask is not None or target.liver_surface_fraction is None
     ):
@@ -150,7 +172,6 @@ def synthesize(
         stage = Path(temp) / "synthesis"
         stage.mkdir()
         records: list[dict[str, object]] = []
-        wanted = _selection_targets(target)
         box: tuple[int, ...] | None = None
         site: tuple[int, int, int] | None = None
         translation = (0, 0, 0)
@@ -178,14 +199,15 @@ def synthesize(
             )["outputs"]
             return Path(outputs["image"]), Path(outputs["mask"])
 
-        def measure(index: int, drawn: Mask, contour: Mask, mask_path: Path) -> float:
+        def measure(
+            index: int, drawn: Mask, contour: Mask, mask_path: Path, weight: float = 0.0
+        ) -> float:
             """Record one contour's measurements and return its selection score."""
             *shape, diameter = shape_values(contour, (*SHAPE_FEATURES, DIAMETER_FEATURE)).tolist()
-            measured = {"sphericity": shape[1], "max_diameter": diameter}
-            if "solidity" in wanted:
-                measured["solidity"] = solidity(contour)
-            actual = {key: measured[key] for key in wanted}
-            score = float(canberra(list(wanted.values()), list(actual.values())) / len(wanted))
+            actual = {"max_diameter": diameter, "section_solidity": section_solidity(contour)}
+            score = float(
+                canberra([wanted[key] for key in actual], list(actual.values())) / len(actual)
+            )
             if not np.isfinite(score):
                 raise ValueError("Non-finite candidate morphology")
             records.append(
@@ -196,6 +218,8 @@ def synthesize(
                     "shape": shape,
                     "selection_values": actual,
                     "shape_distance": score,
+                    "section_roundness": section_roundness(contour),
+                    "ellipsoid_weight": weight,
                     "voxels_outside_liver": int(np.count_nonzero(drawn & ~liver)),
                     "touches_crop_face": touches_face(contour),
                 }
@@ -221,6 +245,7 @@ def synthesize(
                 bbox_size_mm=box,
                 bbox_center_voxel=site,
                 seeds=[seed + index for index in range(count)],
+                shape=PROPOSAL_SHAPE,
                 enhancement="enhanced CT",
                 diffusion_steps=lmnet_steps,
                 sampler="dpmpp_2m",
@@ -232,19 +257,20 @@ def synthesize(
                 mask_path = stage / "proposals" / f"{seed + index}.nii.gz"
                 _write_mask(proposal, affine, mask_path)
                 drawn = read_mask(mask_path, affine, shape=clean.shape, connected=True)
-                # The mask model's contours average 15% under the requested volume,
-                # have axis ratios of their own and can be pierced by tunnels.
-                # Scaling can tilt a remaining concavity into an axial hole.
-                contour = (
-                    drawn
-                    if touches_face(drawn)
-                    else filled(
-                        rescaled(
-                            filled(drawn), round(target.shape[0]), target.shape[2], target.shape[3]
-                        )
+                contour, weight = drawn, 0.0
+                if not touches_face(drawn):
+                    # The mask model's contours fall short of the requested volume,
+                    # have axis ratios of their own and can be pierced by tunnels.
+                    # Scaling can tilt a remaining concavity into an axial hole.
+                    contour, weight = rescaled(
+                        filled(drawn),
+                        round(target.shape[0]),
+                        target.shape[2],
+                        target.shape[3],
+                        roundness,
                     )
-                )
-                score = measure(index, drawn, contour, mask_path)
+                    contour = filled(contour)
+                score = measure(index, drawn, contour, mask_path, weight)
                 if not touches_face(contour):
                     ranked.append((score, index, contour))
             fixed = not automatic and max_translation_mm is None

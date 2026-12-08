@@ -24,7 +24,7 @@ from lesioncontrol.backend import require_metal
 from lesioncontrol.profile import default_settings
 
 if TYPE_CHECKING:
-    from lesiondiffusion_mlx._typing import Mlx
+    from medmlx_core.typing import MlxRuntime
 
 
 class _Evaluator(Protocol):
@@ -246,7 +246,7 @@ def parity_preflight(
     bound = adapter.bind(features, target_space=adapter.target_space)
     context = arrays["base_context"]
     transformed = bound(context, dict.fromkeys(CONTEXT_FIELDS, ""))
-    frozen = load_stage(base_weights, "linet", cast("Mlx", mx), dtype=mx.float32)
+    frozen = load_stage(base_weights, "linet", cast("MlxRuntime", mx), dtype=mx.float32)
     model = DifferentiableLINet(frozen)
     prediction = model(arrays["input"], arrays["timestep"], transformed)
     _evaluate(bound.normalized_features, transformed, prediction)

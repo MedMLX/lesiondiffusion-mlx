@@ -26,7 +26,8 @@ from lesioncontrol.spatial import (
     SpatialTarget,
     calibrate_appearance,
     liver_surface_fraction,
-    solidity,
+    section_roundness,
+    section_solidity,
 )
 
 
@@ -195,15 +196,34 @@ def test_rescaling_matches_the_ellipsoid_drawn_with_the_requested_axes(
     """A rescaled contour overlaps the ellipsoid drawn at the requested size and axis ratios."""
     shape, center = (64, 52, 44), (31.3, 25.6, 21.2)
     drawn = _ellipsoid(shape, center, radii)
-    scaled = rescaled(
+    scaled, weight = rescaled(
         _ellipsoid(shape, center, (13.5, 9.0, 6.0)),
         int(drawn.sum()),
         radii[1] / radii[0],
         radii[2] / radii[0],
+        0.9,
     )
+    assert weight == 0.0
     assert scaled.sum() == pytest.approx(drawn.sum(), rel=0.005)
     # Each voxelization moves the surface by up to half a voxel; unscaled overlap is under 0.86.
     assert 2 * (scaled & drawn).sum() / (scaled.sum() + drawn.sum()) > 0.96
+
+
+def test_rescaling_rounds_a_box_until_its_sections_reach_the_requested_roundness() -> None:
+    """A box keeps its corners when they are accepted and loses them toward the ellipsoid."""
+    box = np.zeros((64, 64, 64), dtype=np.bool_)
+    box[18:46, 18:46, 22:42] = True
+    # A square overlaps the ellipse with its area and moments by 0.91.
+    assert section_roundness(box) == pytest.approx(0.91, abs=0.01)
+    kept, none = rescaled(box, int(box.sum()), 1.0, 20 / 28, 0.9)
+    np.testing.assert_array_equal(kept, box)
+    assert none == 0.0
+    rounded, weight = rescaled(box, int(box.sum()), 1.0, 20 / 28, 0.97)
+    assert 0.0 < weight < 1.0
+    assert rounded.sum() == pytest.approx(box.sum(), rel=0.005)
+    assert section_roundness(rounded) >= 0.97
+    # Bisection stops at the lightest rounding that suffices, well short of the ellipsoid.
+    assert section_roundness(rounded) < 0.98
 
 
 def test_filling_closes_axial_holes_and_keeps_open_clefts() -> None:
@@ -219,14 +239,19 @@ def test_filling_closes_axial_holes_and_keeps_open_clefts() -> None:
     np.testing.assert_array_equal(filled(crossed), crossed)
 
 
-def test_solidity_is_the_share_of_the_convex_hull_a_contour_fills() -> None:
-    """An L of two 10 x 4 x 4 arms fills 256 of the 328 voxels in its hull."""
-    contour = np.zeros((16, 16, 8), dtype=np.bool_)
-    contour[2:12, 2:6, 2:6] = True
-    assert solidity(contour) == pytest.approx(1.0)
-    contour[2:6, 2:12, 2:6] = True
-    # The hull is a 10 x 10 square without a 6 x 6 right triangle, 4 voxels thick.
-    assert solidity(contour) == pytest.approx(256 / (4 * (100 - 18)))
+def test_section_solidity_counts_notches_in_axial_sections_not_steps_between_them() -> None:
+    """Squares that shift between axial sections are convex in each; a notch is not."""
+    contour = np.zeros((20, 20, 6), dtype=np.bool_)
+    for index in range(6):
+        low = 2 + 4 * (index % 2)
+        contour[low : low + 10, 4:14, index] = True
+    # The 3D hull of this stack holds 800 voxels, so the stack fills 0.75 of it.
+    assert section_solidity(contour) == pytest.approx(1.0)
+    for index in range(6):
+        low = 5 + 4 * (index % 2)
+        contour[low : low + 4, 4:10, index] = False
+    # The notch opens on one edge, so each section keeps 76 voxels of its 10 x 10 hull.
+    assert section_solidity(contour) == pytest.approx(0.76)
 
 
 def test_capsule_clipping_trims_overhang_and_reaches_surface_contact() -> None:

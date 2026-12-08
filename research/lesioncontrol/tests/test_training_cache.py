@@ -18,7 +18,7 @@ from lesioncontrol import training_cache
 from lesioncontrol.profile import ReferenceProfile, default_settings
 
 if TYPE_CHECKING:
-    from lesiondiffusion_mlx._typing import Mlx
+    from medmlx_core.typing import MlxRuntime
 
 
 class _TensorWriter(Protocol):
@@ -74,11 +74,11 @@ def test_completed_cache_avoids_models_and_rejects_replaced_assets(
         assert target_space == "liver_contrast"
         return profile
 
-    def frozen_encoder(model: VqAutoencoder, image: mx.array, runtime: Mlx) -> mx.array:
+    def frozen_encoder(model: VqAutoencoder, image: mx.array, runtime: MlxRuntime) -> mx.array:
         return runtime.full((1, 4, 64, 64, 64), 1.5, dtype=runtime.float32)
 
     def frozen_context(
-        attributes: dict[str, object], text: BiomedTextEncoder, tokenizer: Path, runtime: Mlx
+        attributes: dict[str, object], text: BiomedTextEncoder, tokenizer: Path, runtime: MlxRuntime
     ) -> mx.array:
         assert attributes["CT value"] == f"{mean_hu} HU,"
         return runtime.full((1, 10, 512), 2.5, dtype=runtime.float32)

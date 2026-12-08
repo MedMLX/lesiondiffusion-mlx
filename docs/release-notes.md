@@ -1,18 +1,16 @@
 # Release notes
 
+## 0.4.1
+
+Updates the MLX dependency to [MLX 0.32.5](https://github.com/ml-explore/mlx/releases/tag/v0.32.5).
+
 ## 0.4.0
 
-### Breaking changes
+Adds low-memory slab reconstruction for large CTs, multi-seed mask previewing without inpainting, and stricter NIfTI mask validation.
 
-**Organ, anatomy and lesion masks must be 3D real-valued NIfTI-1 or NIfTI-2 files.** Non-NIfTI formats, 2D volumes, complex or boolean data and unknown spatial unit codes now raise `InvalidInputError`. Meter and micron headers are converted to millimeters.
-
-**Requires `medmlx-core[nifti]>=0.3.2,<0.4`** (was `>=0.3,<0.4`).
-
-### New
-
-**`vq_mode="slab"` reconstructs large CTs with less MLX memory.** It stages VQ activations in temporary files, so it needs free space on `TMPDIR` or the system temp volume, and it requires `inference_mode="conditioned"` and `decoder_mode="reference"`. A 440×440×248 abdominal CT used 2.81 GB peak MLX memory on an M1 Max with 20 diffusion steps, against 92.4 GB in the default mode at 200 steps.
-
-**`draw_lesion_masks` draws LMNet lesion masks for several seeds without inpainting.** Each mask equals the `mask` output of `run` for that seed and box center. Pass a chosen mask to `run` as `lesion_mask_path`.
+### Highlights
+- **Low-memory reconstruction with `vq_mode="slab"`.** Stages activations in `TMPDIR` or system temp space (requires `inference_mode="conditioned"` and `decoder_mode="reference"`). On M1 Max, a 440×440×248 abdominal CT peaks at 2.81 GB MLX memory (20 diffusion steps) versus 92.4 GB in default mode (200 steps), and `details` records `vq_mode`.
+- **Preview multiple lesion masks without inpainting.** `draw_lesion_masks` generates LMNet masks across seeds matching `run`'s `mask` output for that seed and box center. Pass a chosen mask back via `lesion_mask_path`.
 
 ```python
 from lesiondiffusion_mlx import draw_lesion_masks
@@ -24,13 +22,25 @@ masks = draw_lesion_masks(
 )
 ```
 
-**`details` in the `run` result records `vq_mode`.**
+### Upgrade notes
+- **Stricter mask validation and unit conversion.** Organ, anatomy, and lesion masks must be 3D real-valued NIfTI-1 or NIfTI-2 files. Non-NIfTI formats, 2D volumes, complex or boolean data, and unknown spatial unit codes now raise `InvalidInputError`; meter and micron headers convert to millimeters.
+- Requires `medmlx-core[nifti]>=0.3.2,<0.4`.
 
 ## 0.3.0
 
-### Breaking changes
+Adds reusable multi-draw sessions via `load_model()`, fast DPM-Solver++ 2M sampling with scaled FP16 decoding, and `medmlx-core` result alignment.
 
-**`run` returns the shared `medmlx-core` result with a new `artifacts` entry, and the output roles are renamed.** `outputs` keeps the same files under `image` (was `synthetic_image`), `mask` (was `target_mask`) and `raw_image` (was `raw_synthetic_image`); `organ_mask` is unchanged. `artifacts` describes each output, and `details` keeps the run metadata.
+### Highlights
+- **Reuse loaded weights across draws.** `load_model()` loads weights once and reuses validated geometry and the encoded CT latent across repeated `model.run(...)` calls for different seeds or phenotype prompts.
+- **Faster DPM-Solver++ 2M sampling.** Pass `sampler="dpmpp_2m"` and set per-stage counts with `lmnet_diffusion_steps` and `linet_diffusion_steps` (source mode continues to use DDIM).
+- **Scaled FP16 decoding on M5-class GPUs.** Set `decoder_mode="scaled_fp16"` on M5-class GPUs with NAX enabled for roughly 0.12 HU average difference (below 0.5 HU max) from the default FP32 decoder.
+- **Faster, lower-memory 10-step runs.** On a 160x160x128 crop (M5 Max), a 10-step `dpmpp_2m` generated-mask run takes 3.5 s warm at 2.60 GB peak MLX memory with `scaled_fp16`, versus 4.7 s at 5.19 GB with the default FP32 decoder.
+
+### Fixes
+- **Restore previous outputs if publishing fails.** Existing files are restored if publishing new run outputs fails partway.
+
+### Upgrade notes
+- **Updated `run` import, return type, and output keys.** `run` now returns the shared `medmlx-core` result with `artifacts` metadata. In `outputs`, `raw_synthetic_image` is also renamed to `raw_image`, along with the updates below:
 
 ```diff
 -from lesiondiffusion_mlx.medmlx import run
@@ -40,32 +50,14 @@ masks = draw_lesion_masks(
 +print(result["outputs"]["image"], result["outputs"]["mask"])
 ```
 
-**Requires `medmlx-core>=0.3,<0.4`** (was 0.2.x).
-
-### Fixes
-
-**Outputs are restored if publishing the new files fails part-way.**
-
-### New
-
-**`load_model()` loads the weights once for repeated draws** on one CT and lesion outline, for example many seeds or phenotype texts. Each `model.run(...)` takes the same arguments as `run` and returns the same result; the validated geometry and encoded CT latent are reused.
-
-**`sampler="dpmpp_2m"` selects deterministic DPM-Solver++ 2M** and `lmnet_diffusion_steps` / `linet_diffusion_steps` set the step count of each stage. The default 200-step DDIM path is unchanged, and source mode keeps DDIM.
-
-**`decoder_mode="scaled_fp16"` decodes in scaled half precision** on M5-class GPUs with NAX enabled. Lesion-region HU differs from the default FP32 decoder by about 0.12 HU on average (maximum below 0.5 HU).
-
-**The README example now uses `output_region="lesion"`,** which keeps the input CT outside the lesion neighborhood. The default stays `"full"`.
-
-### Faster
-
-**With `sampler="dpmpp_2m"` at 10 steps, a generated-mask run takes 3.5 s warm at 2.60 GB peak MLX memory with `decoder_mode="scaled_fp16"`,** against 4.7 s at 5.19 GB with the default FP32 decoder (M5 Max, 160x160x128 crop). The VQ encoder, LINet and VQ decoder now load one after another, which lowers the scaled path's peak.
+- Requires `medmlx-core>=0.3,<0.4`.
 
 ## 0.2.8
 
+Adds lesion-only output blending to preserve the original CT outside the lesion neighborhood and fixes FP16 decoding overflow in conditioned mode.
+
+### Highlights
+- **Preserve the input CT outside the lesion.** Set `output_region="lesion"` to apply the generated-minus-source VQ difference only within 33 voxels of the lesion on each axis, avoiding the source reconstruction shift seen in box mode.
+
 ### Fixes
-
-**Conditioned inference decodes the VQ latent in FP32 to avoid FP16 overflow.** Source mode retains FP16 arithmetic and reports a clear error if decoding produces non-finite values.
-
-### New
-
-**Keep the input CT with `output_region="lesion"`.** This mode adds the generated-minus-source VQ reconstruction within 33 voxels of the lesion on each axis and preserves the input elsewhere, avoiding the source reconstruction shift retained by box mode.
+- **Prevent FP16 decoding overflow in conditioned mode.** Conditioned inference now decodes the VQ latent in FP32. Source mode stays in FP16 and reports a clear error if decoding produces non-finite values.
