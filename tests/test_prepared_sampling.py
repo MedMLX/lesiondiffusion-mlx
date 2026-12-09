@@ -87,3 +87,31 @@ def test_context_bindings_do_not_cache_evolving_image_or_other_request(
         np.testing.assert_array_equal(
             np.array(actual, dtype=np.float32), np.array(expected, dtype=np.float32)
         )
+
+
+def test_ddim_preserves_source_direction_rounding(mx: MlxRuntime) -> None:
+    """The source power operation fixes the direction coefficient at each timestep."""
+    sampler = DdimSampler(mx.array(np.linspace(0.999, 0.001, 1000, dtype=np.float32)), mx, 4)
+    image = mx.zeros((1, 1, 1, 1, 8))
+    context = mx.zeros((1, 2, 4))
+    values = mx.reshape(mx.arange(8), image.shape)
+    noise = 0.3 * values
+    epsilon = 1.75 * values
+
+    def denoise(_image: Array, _time: Array, _context: Array | None) -> Array:
+        return epsilon
+
+    expected = noise
+    for index in reversed(range(4)):
+        previous = sampler.previous[index]
+        sigma = sampler.sigmas[index]
+        predicted = (expected - sampler.sqrt_one_minus[index] * epsilon) / mx.sqrt(
+            sampler.alphas[index]
+        )
+        direction = mx.sqrt(1 - previous - sigma**2) * epsilon
+        expected = mx.sqrt(previous) * predicted + direction + sigma * noise
+        mx.eval(expected)
+    actual = sampler(denoise, context, image, initial_noise=noise, step_noise=(noise,) * 4)
+    np.testing.assert_array_equal(
+        np.asarray(actual, dtype=np.float32), np.asarray(expected, dtype=np.float32)
+    )

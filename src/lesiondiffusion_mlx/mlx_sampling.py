@@ -128,7 +128,8 @@ class DdimSampler:
                 eps = eps[:, : conditioning_image.shape[1]]
             alpha, previous, sigma = self.alphas[index], self.previous[index], self.sigmas[index]
             predicted = (x - self.sqrt_one_minus[index] * eps) / mx.sqrt(alpha)
-            direction = mx.sqrt(mx.maximum(1 - previous - mx.square(sigma), 0.0)) * eps
+            # The source power operation and MLX square round differently in FP32.
+            direction = mx.sqrt(mx.maximum(1 - previous - sigma**2, 0.0)) * eps
             noise = mx.random.normal(shape) if step_noise is None else step_noise[iteration]
             x = mx.sqrt(previous) * predicted + direction + sigma * noise
             mx.eval(x)
@@ -182,7 +183,7 @@ class DdimSampler:
                 eps = eps[:, : conditioning_image.shape[1]]
             alpha, previous, sigma, sqrt_one_minus = (coefficient[i] for i in range(4))
             predicted = (x - sqrt_one_minus * eps) / mx.sqrt(alpha)
-            direction = mx.sqrt(mx.maximum(1 - previous - mx.square(sigma), 0.0)) * eps
+            direction = mx.sqrt(mx.maximum(1 - previous - sigma**2, 0.0)) * eps
             return mx.sqrt(previous) * predicted + direction + sigma * noise
 
         advance = mx.compile(step)
