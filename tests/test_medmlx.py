@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, TypedDict, cast
@@ -621,6 +622,37 @@ def test_slab_vq_preserves_full_reconstruction_and_lesion_output(
             np.testing.assert_allclose(values, expected, atol=0.01, rtol=0)
         else:
             np.testing.assert_array_equal(values, expected)
+
+
+class _WorkingSet:
+    """An MLX stand-in reporting a 16 GB Mac's recommended Metal working set."""
+
+    @staticmethod
+    def device_info() -> dict[str, int]:
+        return {"max_recommended_working_set_size": 11_453_251_584}
+
+
+def test_auto_vq_mode_streams_grids_beyond_the_working_set() -> None:
+    """The default selects slab VQ for a full abdominal grid and never starts an oversized run."""
+    runtime = cast("MlxRuntime", _WorkingSet())
+    full, crop = (440, 440, 248), (160, 160, 128)
+
+    default = medmlx.LesionDiffusionOptions(
+        organ="liver", lesion_type="tumor", bbox_size_mm=BBOX_MM, placement="inside_parenchyma"
+    )
+
+    selected, selection = medmlx.select_vq_mode(default, full, runtime)
+    assert selected.vq_mode == "slab"
+    assert selection is not None and selection["estimated_whole_vq_gb"] > 11.5
+    assert medmlx.select_vq_mode(default, crop, runtime)[0].vq_mode == "whole"
+    explicit = replace(default, vq_mode="whole")
+    assert medmlx.select_vq_mode(explicit, full, runtime) == (explicit, None)
+    for unstreamable in (
+        replace(default, inference_mode="source"),
+        replace(default, decoder_mode="scaled_fp16"),
+    ):
+        with pytest.raises(InvalidInputError, match="vq_mode='whole'"):
+            medmlx.select_vq_mode(unstreamable, full, runtime)
 
 
 class _Draw(TypedDict):

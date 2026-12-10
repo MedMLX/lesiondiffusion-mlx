@@ -11,6 +11,7 @@ need human review.
 from __future__ import annotations
 
 import gc
+import math
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -130,6 +131,9 @@ from lesiondiffusion_mlx._options import (
     RunResult as RunResult,
 )
 from lesiondiffusion_mlx._options import (
+    VqSelection as VqSelection,
+)
+from lesiondiffusion_mlx._options import (
     json_safe as _json_safe,
 )
 from lesiondiffusion_mlx._options import (
@@ -190,6 +194,10 @@ from lesiondiffusion_mlx.mlx_sampling import (
 
 _SCALED_CACHE_LIMIT_BYTES: Final = 4 << 30
 _SLAB_CACHE_LIMIT_BYTES: Final = 1 << 30
+# The whole-volume VQ peaks at about five full-resolution 96-channel activations:
+# 93.3 GB for FP32 on a 440x440x248 grid.
+_WHOLE_VQ_ACTIVATIONS: Final = 5
+_VQ_CHANNELS: Final = 96
 
 MODEL: Final[dict[str, str | float]] = {
     "id": MODEL_ID,
@@ -318,7 +326,7 @@ def run(
     linet_diffusion_steps: int | None = None,
     sampler: str | None = None,
     decoder_mode: str = "reference",
-    vq_mode: str = "whole",
+    vq_mode: str = "auto",
     preset: Literal["default", "fast"] = "default",
     seed: int = DEFAULT_SEED,
     inference_mode: str = DEFAULT_INFERENCE_MODE,
@@ -393,7 +401,7 @@ class LesionDiffusionModel:
         linet_diffusion_steps: int | None = None,
         sampler: str | None = None,
         decoder_mode: str = "reference",
-        vq_mode: str = "whole",
+        vq_mode: str = "auto",
         preset: Literal["default", "fast"] = "default",
         seed: int = DEFAULT_SEED,
         inference_mode: str = DEFAULT_INFERENCE_MODE,
@@ -663,12 +671,54 @@ def _generate(
             )
             if prepared is not None:
                 prepared.state.geometry = geometry
+        options, selection = select_vq_mode(
+            options, geometry.source_data.shape, cast("MlxRuntime", import_mlx())
+        )
         spec, stages = _execute_run(geometry, options, directory, outputs, prepared=prepared)
     except MedmlxError:
         raise
     except RuntimeError as exc:
         raise ModelExecutionError(f"LesionDiffusion failed during execution: {exc}") from exc
-    return _run_result(options, geometry, outputs, directory, spec, stages, started_at, started)
+    result = _run_result(
+        options, geometry, outputs, directory, spec, stages, started_at, started
+    )
+    if selection is not None:
+        result["details"]["vq_selection"] = selection
+    return result
+
+
+def select_vq_mode(
+    options: LesionDiffusionOptions, shape: Sequence[int], mx: MlxRuntime
+) -> tuple[LesionDiffusionOptions, VqSelection | None]:
+    """Resolve ``vq_mode="auto"`` from the padded 1 mm grid and this Mac's working set.
+
+    Whole-volume VQ runs when its estimated peak fits Metal's recommended working
+    set. Otherwise conditioned inference with the reference decoder streams the VQ
+    in slabs, which writes the same arrays; other modes raise rather than start a
+    run that would page to swap.
+    """
+    if options.vq_mode != "auto":
+        return options, None
+    half = options.inference_mode == "source" or options.decoder_mode == "scaled_fp16"
+    estimate = _WHOLE_VQ_ACTIVATIONS * math.prod(shape) * _VQ_CHANNELS * (2 if half else 4)
+    working_set = int(mx.device_info()["max_recommended_working_set_size"])
+    selection: VqSelection = {
+        "requested": "auto",
+        "estimated_whole_vq_gb": round(estimate / 1e9, 1),
+        "working_set_gb": round(working_set / 1e9, 1),
+    }
+    if estimate <= working_set:
+        return replace(options, vq_mode="whole"), selection
+    if options.inference_mode == "conditioned" and options.decoder_mode == "reference":
+        return replace(options, vq_mode="slab"), selection
+    grid = "x".join(str(int(size)) for size in shape)
+    raise InvalidInputError(
+        f"LesionDiffusion whole-volume VQ on the {grid} 1 mm grid needs about "
+        f"{estimate / 1e9:.0f} GB, more than this Mac's {working_set / 1e9:.0f} GB "
+        "Metal working set. Use inference_mode='conditioned' with "
+        "decoder_mode='reference' to stream the VQ in slabs, crop the CT around the "
+        "organ, or pass vq_mode='whole' to run it anyway."
+    )
 
 
 @contextmanager

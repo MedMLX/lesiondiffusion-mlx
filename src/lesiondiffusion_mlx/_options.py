@@ -113,6 +113,14 @@ class GenerationSpec(TypedDict):
     compositing: NotRequired[dict[str, object]]
 
 
+class VqSelection(TypedDict):
+    """How ``vq_mode="auto"`` chose whole-volume or slab VQ for the 1 mm grid."""
+
+    requested: str
+    estimated_whole_vq_gb: float
+    working_set_gb: float
+
+
 class RunDetails(TypedDict):
     """JSON-safe run record with effective requested step counts for each stage."""
 
@@ -128,6 +136,7 @@ class RunDetails(TypedDict):
     sampler: str
     decoder_mode: str
     vq_mode: str
+    vq_selection: NotRequired[VqSelection]
     generation_spec: GenerationSpec
     stages: dict[str, dict[str, object]]
     output_region: str
@@ -170,7 +179,7 @@ class LesionDiffusionOptions:
     linet_diffusion_steps: int | None = None
     sampler: str | None = None
     decoder_mode: str = "reference"
-    vq_mode: str = "whole"
+    vq_mode: str = "auto"
     preset: Literal["default", "fast"] = "default"
 
     def __post_init__(self) -> None:
@@ -206,8 +215,8 @@ class LesionDiffusionOptions:
             raise InvalidInputError("LesionDiffusion decoder_mode must be reference or scaled_fp16")
         if self.inference_mode == "source" and self.decoder_mode != "reference":
             raise InvalidInputError("LesionDiffusion source mode requires decoder_mode='reference'")
-        if self.vq_mode not in {"whole", "slab"}:
-            raise InvalidInputError("LesionDiffusion vq_mode must be whole or slab")
+        if self.vq_mode not in {"auto", "whole", "slab"}:
+            raise InvalidInputError("LesionDiffusion vq_mode must be auto, whole or slab")
         if self.vq_mode == "slab" and (
             self.inference_mode != "conditioned" or self.decoder_mode != "reference"
         ):
@@ -376,7 +385,7 @@ def parse_options(
     linet_diffusion_steps: object = None,
     sampler: object = None,
     decoder_mode: object = "reference",
-    vq_mode: object = "whole",
+    vq_mode: object = "auto",
     preset: object = "default",
 ) -> LesionDiffusionOptions:
     """Validate request values and construct generation options."""

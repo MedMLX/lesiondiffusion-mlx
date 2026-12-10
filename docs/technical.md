@@ -425,7 +425,8 @@ in decimal GB. It excludes the allocator's free-buffer cache, host preprocessing
 other applications. The earlier 5.19 GB conditioned and 3.46 GB source measurements
 used the AMOS 0008 RAS 160×160×128 crop and 200 diffusion steps on an M5 Max; the
 same conditioned run on the M1 Max reached 7.58 GB (see below). On the full
-440×440×248 grid, the previous whole-volume M1 Max measurement was 92.4 GB.
+440×440×248 grid from HCC_063, the whole-volume conditioned run (DDIM20) peaked at
+93.3 GB on an M5 Max with MLX 0.32.5 at `caec674`, in two runs.
 
 ### Upstream inference
 
@@ -471,54 +472,65 @@ across all three runs.
 The VQ decoder set the peak at each size, growing by about 2.31 GB per million
 voxels. A single 96-channel FP32 activation at 440×440×248 occupies 18.4 GB.
 Splitting a convolution and concatenating its outputs still materializes that
-activation. Staging the activations lets each layer release its MLX buffers
-before loading the next slab.
+activation, so slab VQ never builds a full-resolution 96-channel feature.
+
+### VQ mode selection
+
+`vq_mode="auto"` estimates the whole-volume VQ peak as five 96-channel
+activations on the padded 1 mm grid (four bytes per value, two in source mode or
+with `scaled_fp16`). It runs whole-volume VQ when the estimate fits
+`max_recommended_working_set_size` from `mx.device_info()`, and slab VQ otherwise.
+When slab VQ is unavailable (source mode or `scaled_fp16`), the run stops with an
+error that names conditioned reference decoding, cropping, or `vq_mode="whole"`.
+`details["vq_selection"]` records the estimate and the working set. Explicit
+`"whole"` and `"slab"` are used as given.
 
 ### Slab VQ
 
 `vq_mode="slab"` runs the same VQ layers and codebook search as conditioned
-`vq_mode="whole"`, using the FP16 encoder and FP32 decoder. It stages intermediate
-activations in temporary files in NCDHW order. Each GroupNorm statistic sees every
-spatial position in its group. Convolution reads the neighboring depth planes
-needed by its kernel, keeps only the requested output planes and uses the same
-boundary padding and factor-two sampling phase. This preserves full-volume context
-and lets each output region use its existing reconstruction and compositing.
+`vq_mode="whole"`, using the FP16 encoder and FP32 decoder, without temporary
+files. Half-resolution layers run on whole arrays. Each full-resolution layer is a
+node in a lazy graph that produces axial planes on demand: a convolution reads the
+depth planes its kernel needs from its input's rolling window, and each window keeps
+only the planes that a later reader will revisit. Slabs hold about 2,097,152
+voxels. GroupNorm statistics are accumulated over the streamed planes in the same
+16,384-value chunks, shifts and merge order as the medmlx-core native GroupNorm
+kernel, so each statistic matches the whole-volume value exactly when whole-volume
+VQ uses that kernel. The padded grid must hold fewer than 715,827,883 voxels. The
+file runner caps the free MLX cache at 1 GiB and restores the caller's limit after
+native generation. `"slab"` requires `inference_mode="conditioned"` and
+`decoder_mode="reference"`.
 
-VQ traverses the volume by axial slab for convolution and by channel group for
-normalization statistics. CPU work stages the activations between file storage and
-MLX. Temporary files are discarded when their last layer finishes using them and
-when a stage fails. For the released 96-channel model, reserve up to three full-size
-FP32 features on disk (55.3 GB for 440×440×248). Set `TMPDIR` before starting
-Python to choose the temporary volume. The padded grid may have up to 1,048,576
-voxels per axial plane and must fit one FP32 normalization group in less than 2 GiB.
-The file runner caps the free MLX cache at 1 GiB and restores the caller's limit
-after native generation.
-`"slab"` requires `inference_mode="conditioned"` and `decoder_mode="reference"`.
+### Slab measurements on M5 Max
 
-### Slab measurements on M1 Max
+The runs used an M5 Max with 128 GiB, macOS 27.2, Python 3.13.17, MLX 0.32.5,
+medmlx-core 0.3.6 and the released EMA weights, with conditioned inference,
+`output_region="full"`, DDIM20, seed 23 and a 30×30×20 mm liver tumor box. The
+160×160×128 crop is from HCC_063 with the box at (80, 80, 64). The full HCC_063 run
+used the original 512×512×99 CT and liver annotation, standardized by `run` to RAS
+440×440×248 with the box at (321, 198, 175). Each wall time covers a fresh `run`
+call through synchronization, including geometry preparation, weight loading,
+diffusion and NIfTI writing, measured with `benchmarks/pipeline.py`.
 
-The cold slab runs used the same hardware, precision and DDIM20 controls as the
-stage profiles. The full HCC_063 run used the original 512×512×99 CT and liver
-annotation, standardized by `run` to RAS 440×440×248 with the box centered at
-(321, 198, 175). Each wall time covers a fresh `run` call through synchronization,
-including geometry preparation, weight loading, diffusion and NIfTI writing.
-The MLX peak was reset once before each call.
+| RAS grid | VQ mode | Peak MLX | Wall time | Output vs whole |
+| --- | --- | ---: | ---: | --- |
+| 160×160×128 | whole | 5.36 GB | 6.7 s | reference |
+| 160×160×128 | slab | 5.10 GB | 10.4 s | bit-identical |
+| 440×440×248 | whole | 93.3 GB | 62.3 s | reference |
+| 440×440×248 | slab | 8.16 GB | 82.7 s | rounding; see below |
 
-| RAS grid | Peak MLX | Wall time |
-| --- | ---: | ---: |
-| 160×160×128 | 2.78 GB | 75.3 s |
-| 240×240×160 | 2.78 GB | 151.6 s |
-| 440×440×248 | 2.81 GB | 815.8 s |
-
-On the full grid, VQ encoding took 190.2 s and decoding with HU export took
-583.3 s. The run wrote finite output and a 7,614-voxel lesion mask. The swap-out
-counter stayed constant across all three slab runs.
-
-The paired DDIM20 comparisons at 160×160×128 and 240×240×160 produced
-bit-identical CT arrays, lesion and organ masks and affines. The maximum and
-mean absolute differences were both 0 HU over the full written region and
-within the lesion mask on each crop. Full-volume output on 440×440×248 was
-verified for geometry and finite values.
+The 160×160×128 runs wrote bit-identical CT arrays, lesion and organ masks and
+affines. VQ encode and decode alone were also bit-identical on the 240×240×160
+crop, where slab decoding peaked at 5.57 GB against 12.16 GB for whole-volume
+decoding. On the 440×440×248 grid, a 96-channel GroupNorm group is not a multiple
+of 16,384 values and exceeds 2^24, so whole-volume VQ falls back from the native
+GroupNorm kernel and the two modes differ by floating-point rounding. The FP16
+encoder latents differed by at most 0.0083 (mean magnitude 0.49), and decoding the
+same latent in both modes differed by at most 1.1×10⁻⁴ on the normalized scale.
+Where a latent lies near two codebook entries, that rounding selects a different
+entry: the written CT differed by more than 10 HU in 13,756 of 48.0 million voxels
+outside the lesion (maximum 188 HU, mean 0.08 HU). Inside the 7,614-voxel lesion
+the maximum difference was 5.6 HU, and the lesion and organ masks were identical.
 
 ### Default-path parity
 

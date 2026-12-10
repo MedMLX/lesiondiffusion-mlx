@@ -5,7 +5,8 @@ as the target. Required environment variables are ``LESION_BENCH_IMAGE``,
 ``LESION_BENCH_ORGAN_MASK`` and ``LESION_BENCH_WEIGHTS``. Optional suffixes
 are ``LESION_MASK``, ``ANATOMY_MASK``, ``OUTPUT_REGION`` (lesion), ``MODE``
 (conditioned), ``STEPS`` (200), ``LMNET_STEPS`` / ``LINET_STEPS`` (shared count),
-``SAMPLER`` (ddim), ``DECODER_MODE`` (reference), ``SEED`` (23), and ``VARIANT`` (candidate).
+``SAMPLER`` (ddim), ``DECODER_MODE`` (reference), ``VQ_MODE`` (auto), ``CENTER``
+(``I,J,K`` box center, 80,80,64), ``SEED`` (23), and ``VARIANT`` (candidate).
 The factory loads no model: cold and warm calls both include model loading,
 compilation, sampling and NIfTI writing, as the public API currently does.
 
@@ -63,6 +64,9 @@ def _case(variant: str) -> dict[str, object]:
     mode = os.environ.get("LESION_BENCH_MODE", "conditioned")
     sampler = os.environ.get("LESION_BENCH_SAMPLER", "ddim")
     decoder_mode = os.environ.get("LESION_BENCH_DECODER_MODE", "reference")
+    vq_mode = os.environ.get("LESION_BENCH_VQ_MODE", "auto")
+    center_name = os.environ.get("LESION_BENCH_CENTER", "80,80,64")
+    center = cast(tuple[int, int, int], tuple(int(value) for value in center_name.split(",")))
     steps = int(os.environ.get("LESION_BENCH_STEPS", "200"))
     lmnet_steps_name = os.environ.get("LESION_BENCH_LMNET_STEPS")
     linet_steps_name = os.environ.get("LESION_BENCH_LINET_STEPS")
@@ -105,6 +109,8 @@ def _case(variant: str) -> dict[str, object]:
             "inference_mode": mode,
             "sampler": sampler,
             "decoder_mode": decoder_mode,
+            "vq_mode": vq_mode,
+            "bbox_center_voxel": list(center),
             "execution": variant,
             "steps": steps,
             "stage_steps_requested": {
@@ -143,13 +149,14 @@ def _case(variant: str) -> dict[str, object]:
                 organ="liver",
                 lesion_type="tumor",
                 bbox_size_mm=(30, 30, 20) if lesion is None else None,
-                bbox_center_voxel=(80, 80, 64) if lesion is None else None,
+                bbox_center_voxel=center if lesion is None else None,
                 placement="inside_parenchyma",
                 diffusion_steps=steps,
                 lmnet_diffusion_steps=lmnet_steps,
                 linet_diffusion_steps=linet_steps,
                 sampler=sampler,
                 decoder_mode=decoder_mode,
+                vq_mode=vq_mode,
                 seed=seed,
                 inference_mode=mode,
                 output_region=region,
@@ -166,6 +173,7 @@ def _case(variant: str) -> dict[str, object]:
                     "diffusion_steps_requested": details["diffusion_steps"],
                     "sampler": details["sampler"],
                     "decoder_mode": details["decoder_mode"],
+                    "vq_mode": details["vq_mode"],
                     "stage_steps_requested": {
                         "lmnet": steps if lmnet_steps is None else lmnet_steps,
                         "linet": steps if linet_steps is None else linet_steps,
@@ -187,8 +195,8 @@ def _case(variant: str) -> dict[str, object]:
     lin_count = steps if linet_steps is None else linet_steps
     return {
         "name": (
-            f"pipeline-{variant}-{sampler}-{decoder_mode}-{mode}-{mask_source}-{region}"
-            f"-lm{lm_count}-lin{lin_count}-seed{seed}"
+            f"pipeline-{variant}-{sampler}-{decoder_mode}-{vq_mode}-{mode}-{mask_source}"
+            f"-{region}-lm{lm_count}-lin{lin_count}-seed{seed}"
         ),
         "args": (pipeline,),
     }

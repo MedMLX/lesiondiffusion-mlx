@@ -27,14 +27,13 @@ Add synthetic lesions to CT with native MLX, with controls for organ, size, plac
 | `lesiondiffusion`, conditioned mode (default) | 1.7 GB | 5.19 GB | M5 Max, 160×160×128, 1 mm RAS crop, 200 diffusion steps |
 | `lesiondiffusion`, conditioned mode (default) | 1.7 GB | 7.58 GB | M1 Max (64 GB), 160×160×128, 1 mm RAS crop, 200 diffusion steps |
 | `lesiondiffusion`, source mode | 1.7 GB | 3.46 GB | M5 Max, 160×160×128, 1 mm RAS crop, 200 diffusion steps |
-| `lesiondiffusion`, conditioned mode (default) | 1.7 GB | 92.4 GB | M1 Max (64 GB), 440×440×248, 1 mm RAS, 200 diffusion steps |
-| `lesiondiffusion`, conditioned with `vq_mode="slab"` | 1.7 GB | 2.81 GB | M1 Max (64 GB), 440×440×248, 1 mm RAS from a 512×512×99 abdominal CT, 20 diffusion steps |
+| `lesiondiffusion`, conditioned with `vq_mode="whole"` | 1.7 GB | 93.3 GB | M5 Max, 440×440×248, 1 mm RAS from a 512×512×99 abdominal CT, 20 diffusion steps |
+| `lesiondiffusion`, conditioned with `vq_mode="slab"` | 1.7 GB | 8.16 GB | M5 Max, 440×440×248, 1 mm RAS from a 512×512×99 abdominal CT, 20 diffusion steps |
 
-In the default mode, memory grows with the standardized 1 mm volume, because the
-whole volume is encoded and decoded. For a large CT, either crop the CT and organ
-mask together on the same grid, or pass `vq_mode="slab"` to reconstruct the full
-volume with less MLX memory. The slab path needs temporary disk space on `TMPDIR`
-or the system temp volume: allow 56 GB free for a 440×440×248 grid.
+Whole-volume VQ memory grows with the standardized 1 mm volume. The default
+`vq_mode="auto"` keeps it when its estimate fits the Mac's Metal working set and
+otherwise streams the VQ in axial slabs, which keeps the full volume and writes the
+same output on the tested crops.
 
 The [technical notes](https://github.com/MedMLX/lesiondiffusion-mlx/blob/main/docs/technical.md)
 give the precision of each network in these measurements.
@@ -91,7 +90,7 @@ downloads them ahead of time. To use your own copy, pass a folder containing
 | `lmnet_diffusion_steps`, `linet_diffusion_steps` | Optional stage overrides; each defaults to `diffusion_steps` |
 | `sampler` | `"ddim"` (default) or `"dpmpp_2m"` in conditioned mode |
 | `decoder_mode` | `"reference"` (default) or `"scaled_fp16"` with conditioned mode and enabled NAX |
-| `vq_mode` | `"whole"` (default) or `"slab"` in conditioned mode with the reference decoder. Slab mode uses temporary files for VQ activations and supports all output regions |
+| `vq_mode` | `"auto"` (default), `"whole"` or `"slab"`. Slab mode streams the VQ in memory and needs conditioned mode with the reference decoder; `"auto"` picks it when whole-volume VQ would not fit |
 | `inference_mode` | `"conditioned"` (default) or `"source"`; see below |
 | `output_region` | `"full"` (default), `"box"` or `"lesion"`; see below |
 | `weights_path` | Optional folder containing `model.safetensors` and `tokenizer.json` |

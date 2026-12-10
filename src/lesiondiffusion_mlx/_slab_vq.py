@@ -1,101 +1,140 @@
-"""Run the conditioned VQ on Metal with file-backed intermediate activations."""
+"""Run the conditioned VQ by depth slab without materializing full-resolution features.
+
+The VQ's only full-resolution layers are the encoder's input convolution, first
+residual block and downsampling convolution, and the decoder's upsampling
+convolution, last two residual blocks and output convolution. Every 96-channel
+activation at that resolution stays lazy here: a slab of output planes is computed
+from the half-resolution latent or the one-channel CT, through each intermediate
+layer over the depth halo its 3x3x3 kernels need, and only the slab's output planes
+are kept. Half-resolution layers run unchanged on whole arrays.
+
+GroupNorm still uses every spatial position of its group. Before a normalized
+layer runs, one pass over the slabs recomputes its input and reduces it into the
+same per-chunk FP32 partial sums as ``medmlx_core.group_norm.group_norm_affine``,
+in the same order, so the folded affine is bit-identical to the whole-volume one.
+A decoder with five full-resolution GroupNorms therefore makes six slab passes,
+trading convolution work for memory that no longer grows with 96 full-resolution
+channels.
+"""
 
 from __future__ import annotations
 
 import math
-import shutil
-from contextlib import ExitStack
+from dataclasses import dataclass
 from functools import lru_cache
-from io import FileIO
-from tempfile import TemporaryFile, gettempdir
-from typing import TYPE_CHECKING, Self, cast
-from weakref import WeakSet, finalize
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
-from medmlx_core.errors import InvalidInputError, ModelExecutionError
-from medmlx_core.group_norm import group_norm_affine
+from medmlx_core.errors import InvalidInputError
 from medmlx_core.nax_conv import nax_conv3d
-from medmlx_core.ops import group_norm_ncdhw
 
-from lesiondiffusion_mlx._source_half import group_norm_half
 from lesiondiffusion_mlx.mlx_model import VqAutoencoder, vq_decode_layers, vq_encode_layers
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
-    from types import TracebackType
+    from collections.abc import Callable
 
     from medmlx_core.typing import MetalKernel, MlxRuntime
 
     from lesiondiffusion_mlx._arrays import HostArray
-    from lesiondiffusion_mlx._typing import Array, Dtype
+    from lesiondiffusion_mlx._typing import Array
 
-_SLAB_VOXELS = 1 << 20
-# One trained GroupNorm group holds six channels. Keep its FP32 read below
-# 2 GiB, including on hosts whose file I/O requires signed 32-bit read sizes.
-_GROUP_BYTES_LIMIT = 2 << 30
-_VQ_CHANNELS = 96
-_VQ_GROUPS = 16
+# Output voxels per slab. Each intermediate layer adds its depth halo to this.
+_SLAB_VOXELS = 1 << 21
+_GROUPS = 16
+# medmlx_core.group_norm reduces each group in CHUNK-value slices with TG threads.
+# Statistics stay bit-identical only while these and the kernels below match it.
+_CHUNK = 16384
+_THREADS = 256
 
 
 def require_slab_capacity(shape: tuple[int, ...]) -> None:
-    """Check the padded RAS shape and storage for the three live FP32 features."""
-    voxels = math.prod(shape)
-    feature_bytes = voxels * _VQ_CHANNELS * np.dtype(np.float32).itemsize
-    if shape[0] * shape[1] > _SLAB_VOXELS or feature_bytes // _VQ_GROUPS >= _GROUP_BYTES_LIMIT:
+    """Check that one padded RAS grid's normalization groups fit 32-bit indexing."""
+    if math.prod(shape) * (96 // _GROUPS) >= 1 << 32:
         raise InvalidInputError(
-            "LesionDiffusion slab VQ requires at most 1,048,576 voxels per axial plane "
-            "and less than 2 GiB per FP32 normalization group"
-        )
-    required = 3 * feature_bytes
-    if shutil.disk_usage(gettempdir()).free < required:
-        raise ModelExecutionError(
-            f"LesionDiffusion slab VQ needs {required / 1e9:.1f} GB of free temporary storage. "
-            "Set TMPDIR to a volume with enough free space."
+            "LesionDiffusion slab VQ requires fewer than 715,827,883 voxels in the 1 mm grid"
         )
 
 
-class _Volume:
-    """An unbuffered temporary file in channel-major D, H, W order, batch size one."""
+# Each threadgroup reduces one chunk of one (group, chunk) job exactly as
+# medmlx_core's partial kernel does, but reads the group's values from a depth tile
+# of the layer input or, for the first values of a channel, from its saved head.
+_PARTIAL = r"""
+const uint SIZE = dims[0], S = dims[1], TILE_OFF = dims[2], TILE_N = dims[3];
+const uint HEAD = dims[4], GW = dims[5];
+const uint job = threadgroup_position_in_grid.x;
+const uint g = jobs[job * 2], chunk = jobs[job * 2 + 1];
+const uint tid = thread_position_in_threadgroup.x;
+const float shift = float(head[ulong(g * GW) * HEAD]);
+const uint start = chunk * CHUNK, stop = min(start + CHUNK, SIZE);
+float s = 0.0f, ss = 0.0f;
+for (uint i = start + tid * 4; i < stop; i += TG * 4) {
+  const uint c = g * GW + i / S, v = i % S;
+  const device T* p = (v >= TILE_OFF && v - TILE_OFF + 4 <= TILE_N)
+      ? tile + ulong(c) * TILE_N + (v - TILE_OFF)
+      : head + ulong(c) * HEAD + v;
+  const float4 v4 = float4(float(p[0]), float(p[1]), float(p[2]), float(p[3])) - shift;
+  s += v4.x + v4.y + v4.z + v4.w;
+  ss = fma(v4.x, v4.x, fma(v4.y, v4.y, fma(v4.z, v4.z, fma(v4.w, v4.w, ss))));
+}
+threadgroup float reduced[2][TG / 32];
+s = simd_sum(s);
+ss = simd_sum(ss);
+if (thread_index_in_simdgroup == 0) {
+  reduced[0][simdgroup_index_in_threadgroup] = s;
+  reduced[1][simdgroup_index_in_threadgroup] = ss;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid == 0) {
+  float a = 0.0f, b = 0.0f;
+  for (uint i = 0; i < TG / 32; i++) { a += reduced[0][i]; b += reduced[1][i]; }
+  partials[job * 2] = a;
+  partials[job * 2 + 1] = b;
+}
+"""
 
-    def __init__(
-        self, file: FileIO, shape: tuple[int, int, int, int, int], dtype: np.dtype[np.floating]
-    ) -> None:
-        self.file = file
-        _, self.channels, self.depth, self.height, self.width = shape
-        self.dtype = dtype
-        self.plane_bytes = self.height * self.width * dtype.itemsize
+# medmlx_core's affine kernel for batch one, with each group's shift from its head.
+_AFFINE = r"""
+const uint G = dims[0], C = dims[1], SIZE = dims[2], CHUNKS = dims[3], HEAD = dims[4];
+const uint bg = thread_position_in_grid.x;
+if (bg >= G) return;
+float count = 0.0f, mean = 0.0f, m2 = 0.0f;
+for (uint c = 0; c < CHUNKS; c++) {
+  const float n = float(min(uint(CHUNK), uint(SIZE) - c * CHUNK));
+  const float s = partials[(bg * CHUNKS + c) * 2], ss = partials[(bg * CHUNKS + c) * 2 + 1];
+  const float chunk_mean = s / n;
+  const float total = count + n;
+  const float delta = chunk_mean - mean;
+  mean += delta * (n / total);
+  m2 += max(ss - s * chunk_mean, 0.0f) + delta * delta * (count * n / total);
+  count = total;
+}
+mean += float(head[ulong(bg) * (C / G) * HEAD]);
+const float rstd = metal::precise::rsqrt(m2 / count + epsilon[0]);
+for (uint j = 0; j < C / G; j++) {
+  const uint c = bg * (C / G) + j;
+  const float scale = rstd * float(weight[c]);
+  affine[c * 2] = scale;
+  affine[c * 2 + 1] = float(bias[c]) - mean * scale;
+}
+"""
 
-    def _transfer(
-        self,
-        data: HostArray,
-        start: int,
-        channel: int,
-        operation: Callable[[memoryview], int | None],
-    ) -> None:
-        """Transfer adjacent groups in one call, or one depth interval per channel."""
-        def transfer(block: HostArray, first_plane: int) -> None:
-            buffer = memoryview(block).cast("B")
-            self.file.seek(first_plane * self.plane_bytes)
-            if operation(buffer) != buffer.nbytes:
-                raise OSError("Incomplete VQ temporary activation transfer")
 
-        if data.shape[2] == self.depth:
-            transfer(data, channel * self.depth)
-        else:
-            for index in range(data.shape[1]):
-                transfer(data[0, index], (channel + index) * self.depth + start)
-
-    def read(self, start: int, stop: int, channel: int = 0, count: int | None = None) -> HostArray:
-        """Read an axial slab or complete adjacent channels into one host buffer."""
-        channels = self.channels if count is None else count
-        out = np.empty((1, channels, stop - start, self.height, self.width), dtype=self.dtype)
-        self._transfer(out, start, channel, self.file.readinto)
-        return out
-
-    def write(self, data: Array, start: int = 0, channel: int = 0) -> None:
-        """Export an evaluated MLX slab to disk without changing its dtype."""
-        values = np.ascontiguousarray(cast("HostArray", np.asarray(data)), dtype=self.dtype)
-        self._transfer(values, start, channel, self.file.write)
+@lru_cache(maxsize=1)
+def _stat_kernels(mx: MlxRuntime) -> tuple[MetalKernel, MetalKernel]:
+    return (
+        mx.fast.metal_kernel(
+            name="lesion_vq_slab_group_partial",
+            input_names=["tile", "head", "jobs", "dims"],
+            output_names=["partials"],
+            source=_PARTIAL,
+        ),
+        mx.fast.metal_kernel(
+            name="lesion_vq_slab_group_affine",
+            input_names=["partials", "head", "weight", "bias", "epsilon", "dims"],
+            output_names=["affine"],
+            source=_AFFINE,
+        ),
+    )
 
 
 # Keep the same FP32 affine and precise SiLU as medmlx-core's native GroupNorm.
@@ -128,19 +167,76 @@ def _apply_kernel(mx: MlxRuntime) -> MetalKernel:
     )
 
 
+@dataclass(eq=False, frozen=True, slots=True)
+class _Source:
+    """A materialized full-resolution array, here the one-channel normalized CT."""
+
+    array: Array
+
+
+@dataclass(eq=False, frozen=True, slots=True)
+class _Upsample:
+    """Nearest 2x upsampling of a materialized latent, then a padding-1 convolution."""
+
+    latent: Array
+    key: str
+
+
+@dataclass(eq=False, frozen=True, slots=True)
+class _Conv:
+    """``residual + conv(silu(norm(x)))``; ``norm`` and ``residual`` are optional."""
+
+    x: _Node
+    key: str
+    padding: int
+    norm: str | None = None
+    eps: float = 1e-6
+    residual: _Node | None = None
+
+
+type _Node = _Source | _Upsample | _Conv
+type _Value = Array | _Node
+
+
+def _inputs(node: _Node) -> tuple[_Node, ...]:
+    if isinstance(node, _Conv):
+        return (node.x,) if node.residual is None else (node.x, node.residual)
+    return ()
+
+
+def _topological(final: _Node) -> list[_Node]:
+    """Return ``final`` and its inputs, each after the nodes it reads.
+
+    Iterative, because a recursive closure would form a reference cycle that keeps
+    the nodes' arrays alive until garbage collection.
+    """
+    order: list[_Node] = []
+    seen: set[int] = set()
+    stack: list[tuple[_Node, bool]] = [(final, False)]
+    while stack:
+        node, expanded = stack.pop()
+        if expanded:
+            order.append(node)
+        elif id(node) not in seen:
+            seen.add(id(node))
+            stack.append((node, True))
+            stack.extend((child, False) for child in reversed(_inputs(node)))
+    return order
+
+
 class SlabVqAutoencoder(VqAutoencoder):
-    """Conditioned VQ with whole-grid GroupNorm and layer-local depth halos."""
+    """Conditioned VQ with whole-grid GroupNorm and full-resolution depth slabs."""
 
     def encode(self, x: Array) -> Array:
-        """Encode all voxels, retaining only the four-channel latent in MLX."""
-        with _SlabLayers(self, x.dtype) as layers:
-            return layers.load(vq_encode_layers(layers, layers.store(x)))
+        """Encode all voxels; only the half-resolution activations are materialized."""
+        layers = _SlabLayers(self, tuple(int(size) for size in x.shape[2:]))
+        return layers.array(vq_encode_layers(layers, x))
 
     def decode(self, z: Array, *, quantize: bool = True) -> Array:
         """Use the reference codebook search and reconstruct the entire CT in slabs."""
         z = self.quantize(z) if quantize else z
-        with _SlabLayers(self, z.dtype) as layers:
-            return layers.load(vq_decode_layers(layers, layers.store(z)))
+        layers = _SlabLayers(self, tuple(2 * int(size) for size in z.shape[2:]))
+        return layers.array(vq_decode_layers(layers, z))
 
     def convolve_slab(
         self, x: Array, key: str, *, padding: int, affine: Array | None, residual: Array | None
@@ -192,137 +288,367 @@ class SlabVqAutoencoder(VqAutoencoder):
 
 
 class _SlabLayers:
-    """Stage activations on disk and run model arithmetic on the active Metal stream."""
+    """Build VQ layers lazily and evaluate them one depth slab at a time.
 
-    def __init__(self, model: SlabVqAutoencoder, dtype: Dtype) -> None:
+    Arrays on the full-resolution grid become lazy nodes. A residual block on a
+    half-resolution array is streamed too, then materialized, so it holds its input
+    and output but never their whole-grid intermediates. Other half-resolution
+    layers, and grids whose voxel count is not a multiple of four (which the
+    whole-volume path also normalizes without the native kernels), run eagerly.
+    """
+
+    def __init__(self, model: SlabVqAutoencoder, full: tuple[int, ...]) -> None:
         self.model = model
         self.mx = model.mx
-        self.dtype = np.dtype(np.float16 if dtype == self.mx.float16 else np.float32)
-        self._files: WeakSet[ExitStack] = WeakSet()
+        self.full = full
+        self.affines: dict[_Node, Array] = {}
+        self.grids: dict[_Node, tuple[int, int]] = {}
 
-    def __enter__(self) -> Self:
-        return self
+    # The _VqLayers protocol.
 
-    def __exit__(
-        self, exc_type: type[BaseException] | None, exc: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        # Also close volumes still referenced by an exception traceback.
-        for lifetime in self._files:
-            lifetime.close()
-        if isinstance(exc, OSError):
-            raise ModelExecutionError(
-                f"LesionDiffusion slab VQ temporary storage failed: {exc}. Check TMPDIR."
-            ) from exc
+    def _lazy(self, x: _Value) -> _Node | None:
+        if isinstance(x, _Source | _Upsample | _Conv):
+            return x
+        return _Source(x) if tuple(int(size) for size in x.shape[2:]) == self.full else None
 
-    def _empty(self, channels: int, depth: int, height: int, width: int) -> _Volume:
-        with ExitStack() as opening:
-            file = opening.enter_context(TemporaryFile(buffering=0))
-            volume = _Volume(file, (1, channels, depth, height, width), self.dtype)
-            lifetime = opening.pop_all()
-        # Release completed layer files as soon as no later operation reads them.
-        finalize(volume, lifetime.close)
-        self._files.add(lifetime)
-        return volume
-
-    def store(self, x: Array) -> _Volume:
-        """Stage the low-channel CT or quantized latent at the network boundary."""
-        _, channels, depth, height, width = x.shape
-        volume = self._empty(channels, depth, height, width)
-        volume.write(x)
-        return volume
-
-    def load(self, x: _Volume) -> Array:
-        """Collect a small-channel VQ input or output on the native device."""
-        return self.mx.array(x.read(0, x.depth))
-
-    @staticmethod
-    def _spans(depth: int, height: int, width: int, *, scale: int = 1) -> Iterator[tuple[int, int]]:
-        step = max(1, _SLAB_VOXELS // (height * width * scale))
-        for start in range(0, depth, step):
-            yield start, min(start + step, depth)
-
-    def conv(
-        self, x: _Volume, key: str, *, padding: int = 1,
-        affine: Array | None = None, residual: _Volume | None = None,
-    ) -> _Volume:
-        """Convolve each slab with neighboring planes, cropping only the halo outputs."""
-        array = self.mx.array
-        channels = self.model.weights[key + ".weight"].shape[0]
-        out = self._empty(channels, x.depth, x.height, x.width)
-        for start, stop in self._spans(x.depth, x.height, x.width):
-            lo, hi = max(0, start - padding), min(x.depth, stop + padding)
-            tile = array(x.read(lo, hi))
-            skip = array(residual.read(lo, hi)) if residual is not None else None
-            y = self.model.convolve_slab(tile, key, padding=padding, affine=affine, residual=skip)
-            out.write(y[:, :, start - lo : stop - lo], start)
-            del tile, skip, y
-        return out
-
-    def downsample(self, x: _Volume, key: str) -> _Volume:
-        """Pair output plane i with input planes 2i through 2i+2, including the end pad."""
-        mx = self.mx
-        depth, height, width = x.depth // 2, x.height // 2, x.width // 2
-        out = self._empty(self.model.weights[key + ".weight"].shape[0], depth, height, width)
-        for start, stop in self._spans(depth, x.height, x.width, scale=2):
-            end = min(x.depth, 2 * stop + 1)
-            tile = mx.array(x.read(2 * start, end))
-            tile = mx.pad(tile, [(0, 0), (0, 0), (0, 2 * stop + 1 - end), (0, 1), (0, 1)])
-            out.write(self.model.conv(tile, key, padding=0, stride=2), start)
-            del tile
-        return out
-
-    def upsample_conv(self, x: _Volume, key: str) -> _Volume:
-        """Upsample whole pairs, retaining the nearest-neighbor phase across slabs."""
-        depth, height, width = 2 * x.depth, 2 * x.height, 2 * x.width
-        out = self._empty(self.model.weights[key + ".weight"].shape[0], depth, height, width)
-        for start, stop in self._spans(x.depth, height, width, scale=2):
-            lo, hi = max(0, start - 1), min(x.depth, stop + 1)
-            tile = self.mx.array(x.read(lo, hi))
-            y = self.model.upsample_conv(tile, key)
-            out.write(y[:, :, 2 * (start - lo) : 2 * (stop - lo)], 2 * start)
-            del tile, y
-        return out
+    def conv(self, x: _Value, key: str, *, padding: int = 1) -> _Value:
+        node = self._lazy(x)
+        if node is None:
+            return self.model.conv(cast("Array", x), key, padding=padding)
+        return _Conv(node, key, padding)
 
     def norm_silu_conv(
-        self, x: _Volume, norm_key: str, conv_key: str, *, groups: int, eps: float,
-        residual: _Volume | None = None,
-    ) -> _Volume:
-        """Use the full spatial extent of each group before applying slab convolutions."""
-        mx = self.mx
-        weight = self.model.weights[norm_key + ".weight"]
-        bias = self.model.weights[norm_key + ".bias"]
-        width = x.channels // groups
-        native = (x.depth * x.height * x.width) % 4 == 0
-        normalized = None if native else self._empty(x.channels, x.depth, x.height, x.width)
-        affines: list[Array] = []
-        for start in range(0, x.channels, width):
-            tile = mx.array(x.read(0, x.depth, start, width))
-            w, b = weight[start : start + width], bias[start : start + width]
-            if normalized is None:
-                affine = group_norm_affine(tile, w, b, groups=1, eps=eps, mx=mx)
-                mx.eval(affine)
-                affines.append(affine)
-            else:
-                # The whole-volume path also uses these kernels for an unaligned latent grid.
-                norm = (
-                    group_norm_half(tile, w, b, groups=1, eps=eps, mx=mx)
-                    if tile.dtype == mx.float16
-                    else group_norm_ncdhw(tile, w, b, num_groups=1, eps=eps, mx=mx)
-                )
-                normalized.write(self.model.silu(norm), channel=start)
-                del norm
-            del tile
-        affine = mx.concatenate(affines, axis=0) if normalized is None else None
-        return self.conv(
-            normalized if normalized is not None else x, conv_key, affine=affine, residual=residual
+        self, x: _Value, norm_key: str, conv_key: str, *, groups: int, eps: float
+    ) -> _Value:
+        node = self._lazy(x)
+        if node is None:
+            return self.model.norm_silu_conv(
+                cast("Array", x), norm_key, conv_key, groups=groups, eps=eps
+            )
+        if groups != _GROUPS:
+            raise InvalidInputError("LesionDiffusion slab VQ expects 16 normalization groups")
+        return _Conv(node, conv_key, 1, norm_key, eps)
+
+    def residual(self, x: _Value, key: str) -> _Value:
+        node = self._lazy(x)
+        if node is None:
+            array = cast("Array", x)
+            if math.prod(array.shape[2:]) % 4:
+                return self.model.residual(array, key)
+            # An identity skip keeps the shape, so the output overwrites its input.
+            shortcut = key + ".nin_shortcut.weight" in self.model.weights
+            return self.array(
+                self._residual(_Source(array), key), into=None if shortcut else array
+            )
+        return self._residual(node, key)
+
+    def _residual(self, node: _Node, key: str) -> _Conv:
+        hidden = _Conv(node, key + ".conv1", 1, key + ".norm1")
+        skip = (
+            _Conv(node, key + ".nin_shortcut", 0)
+            if key + ".nin_shortcut.weight" in self.model.weights
+            else node
+        )
+        return _Conv(hidden, key + ".conv2", 1, key + ".norm2", residual=skip)
+
+    def downsample(self, x: _Value, key: str) -> _Value:
+        node = self._lazy(x)
+        if node is None:
+            return self.model.downsample(cast("Array", x), key)
+        return self._downsample(node, key)
+
+    def upsample_conv(self, x: _Value, key: str) -> _Value:
+        if isinstance(x, _Source | _Upsample | _Conv):
+            raise InvalidInputError("LesionDiffusion slab VQ upsamples only the latent")
+        return _Upsample(x, key)
+
+    def array(self, x: _Value, *, into: Array | None = None) -> Array:
+        """Return an eager result, or stream a lazy one into a whole array.
+
+        With ``into``, the lazy result overwrites that source array plane by plane,
+        once no later step reads a plane, and the source no longer exists.
+        """
+        if not isinstance(x, _Source | _Upsample | _Conv):
+            return x
+        self._statistics(x)
+        depth, plane = self.grid(x)
+        stream = _Stream(self, x)
+        source = next(
+            (node for node in stream.ends if isinstance(node, _Source) and node.array is into),
+            None,
         )
 
-    def residual(self, x: _Volume, key: str) -> _Volume:
-        """Keep the input until both convolutions have computed their output plus the skip."""
-        h = self.norm_silu_conv(x, key + ".norm1", key + ".conv1", groups=16, eps=1e-6)
-        if key + ".nin_shortcut.weight" in self.model.weights:
-            x = self.conv(x, key + ".nin_shortcut", padding=0)
-        return self.norm_silu_conv(
-            h, key + ".norm2", key + ".conv2", groups=16, eps=1e-6, residual=x,
+        def part(start: int, stop: int) -> Array:
+            stream.advance(x, stop)
+            values = stream.read(x, start, stop)
+            stream.release(stop)
+            return values
+
+        def limit() -> int:
+            return depth if source is None else stream.first_needed(source)
+
+        return self._assemble(depth, self._spans(depth, plane), part, into=into, limit=limit)
+
+    # Slab evaluation.
+
+    def grid(self, node: _Node) -> tuple[int, int]:
+        """Return the node's depth and voxels per depth plane."""
+        grid = self.grids.get(node)
+        if grid is None:
+            if isinstance(node, _Conv):
+                grid = self.grid(node.x)
+            else:
+                shape = [int(size) for size in node.latent.shape[2:]] if isinstance(
+                    node, _Upsample
+                ) else [int(size) for size in node.array.shape[2:]]
+                scale = 2 if isinstance(node, _Upsample) else 1
+                grid = (scale * shape[0], scale * shape[1] * scale * shape[2])
+            self.grids[node] = grid
+        return grid
+
+    @staticmethod
+    def _spans(depth: int, plane: int) -> list[tuple[int, int]]:
+        step = max(1, _SLAB_VOXELS // plane)
+        return [(start, min(start + step, depth)) for start in range(0, depth, step)]
+
+    def _assemble(
+        self,
+        depth: int,
+        spans: list[tuple[int, int]],
+        part: Callable[[int, int], Array],
+        *,
+        into: Array | None = None,
+        limit: Callable[[], int] | None = None,
+    ) -> Array:
+        """Write each slab into one output array; its lazy inputs are then released.
+
+        Planes at or after ``limit()`` wait until later steps no longer read them in
+        ``into``. Each update reuses the output buffer, which nothing else references.
+        """
+        mx = self.mx
+        out = into
+        pending: list[tuple[int, Array]] = []
+        for start, stop in spans:
+            pending.append((start, part(start, stop)))
+            bound = depth if limit is None or stop == depth else limit()
+            waiting: list[tuple[int, Array]] = []
+            for first, values in pending:
+                count = min(int(values.shape[2]), bound - first)
+                if count > 0:
+                    if out is None:
+                        out = mx.zeros(
+                            (*values.shape[:2], depth, *values.shape[3:]), dtype=values.dtype
+                        )
+                    out[:, :, first : first + count] = values[:, :, :count]
+                if count < int(values.shape[2]):
+                    waiting.append((first + max(count, 0), values[:, :, max(count, 0) :]))
+            pending = waiting
+            del waiting
+            if out is not None:
+                mx.eval(out)
+        self.affines.clear()
+        self.grids.clear()
+        if out is None or pending:
+            raise InvalidInputError("LesionDiffusion slab VQ needs a nonempty depth axis")
+        return out
+
+    def _downsample(self, node: _Node, key: str) -> Array:
+        """Pair output plane i with input planes 2i through 2i+2, including the end pad."""
+        mx = self.mx
+        self._statistics(node)
+        depth, plane = self.grid(node)
+
+        stream = _Stream(self, node)
+
+        def part(start: int, stop: int) -> Array:
+            end = min(depth, 2 * stop + 1)
+            stream.advance(node, end)
+            tile = stream.read(node, 2 * start, end)
+            stream.release(2 * stop)
+            tile = mx.pad(tile, [(0, 0), (0, 0), (0, 2 * stop + 1 - end), (0, 1), (0, 1)])
+            return self.model.conv(tile, key, padding=0, stride=2)
+
+        return self._assemble(depth // 2, self._spans(depth // 2, 2 * plane), part)
+
+    # Exact streamed GroupNorm statistics.
+
+    def _statistics(self, final: _Node) -> None:
+        """Fold the whole-grid affine of every pending GroupNorm, inputs first."""
+        for node in _topological(final):
+            if isinstance(node, _Conv) and node.norm is not None and node not in self.affines:
+                self.affines[node] = self._affine(node.x, node.norm, node.eps)
+
+    def _affine(self, x: _Node, key: str, eps: float) -> Array:
+        """Reduce ``x`` slab by slab into the native kernel's per-chunk partials."""
+        mx = self.mx
+        partial_kernel, affine_kernel = _stat_kernels(mx)
+        depth, plane = self.grid(x)
+        spatial = depth * plane
+        channels = int(self.model.weights[key + ".weight"].shape[0])
+        width = channels // _GROUPS
+        size = width * spatial
+        chunks = -(-size // _CHUNK)
+        head_size = min(spatial, _CHUNK)
+        # A chunk starting in a slab can end in the next planes of its channel, or
+        # wrap into the first values of the next channel, kept as that channel's head.
+        extra = -(-_CHUNK // plane)
+        head: Array | None = None
+        jobs: list[HostArray] = []
+        parts: list[Array] = []
+        stream = _Stream(self, x)
+        for start, stop in self._spans(depth, plane):
+            end = min(depth, stop + extra)
+            stream.advance(x, end)
+            first, tile = stream.window(x, start, end)
+            if head is None:
+                # The first window starts at plane zero and covers the first chunk.
+                head = mx.contiguous(mx.reshape(tile, (channels, -1))[:, :head_size])
+                mx.eval(head)
+            # Each chunk belongs to the slab holding its first value.
+            owned = np.concatenate([
+                np.arange(
+                    -(-(index * spatial + start * plane) // _CHUNK),
+                    -(-(index * spatial + stop * plane) // _CHUNK),
+                    dtype=np.int64,
+                )
+                for index in range(width)
+            ])
+            ids = (np.arange(_GROUPS, dtype=np.int64)[:, None] * chunks + owned[None]).ravel()
+            if ids.size:
+                pairs = np.stack((ids // chunks, ids % chunks), axis=1).astype(np.uint32)
+                dims = [
+                    size, spatial, first * plane, int(tile.shape[2]) * plane, head_size, width,
+                ]
+                part = partial_kernel(
+                    inputs=[tile, head, mx.array(pairs), mx.array(dims, dtype=mx.uint32)],
+                    template=[("T", tile.dtype), ("CHUNK", _CHUNK), ("TG", _THREADS)],
+                    grid=(_THREADS * ids.size, 1, 1),
+                    threadgroup=(_THREADS, 1, 1),
+                    output_shapes=[(ids.size * 2,)],
+                    output_dtypes=[mx.float32],
+                )[0]
+                mx.eval(part)
+                parts.append(part)
+                jobs.append(ids)
+            del tile
+            stream.release(stop)
+        ids = np.concatenate(jobs) if jobs else np.empty(0, dtype=np.int64)
+        if head is None or not np.array_equal(np.sort(ids), np.arange(_GROUPS * chunks)):
+            raise InvalidInputError("LesionDiffusion slab VQ statistics missed a chunk")
+        order = mx.array(np.argsort(ids, kind="stable").astype(np.uint32))
+        partials = mx.reshape(mx.reshape(mx.concatenate(parts), (-1, 2))[order], (-1,))
+        affine = affine_kernel(
+            inputs=[
+                partials, head, self.model.weights[key + ".weight"],
+                self.model.weights[key + ".bias"], mx.array([eps], dtype=mx.float32),
+                mx.array([_GROUPS, channels, size, chunks, head_size], dtype=mx.uint32),
+            ],
+            template=[("CHUNK", _CHUNK)],
+            grid=(_GROUPS, 1, 1),
+            threadgroup=(_GROUPS, 1, 1),
+            output_shapes=[(channels * 2,)],
+            output_dtypes=[mx.float32],
+        )[0]
+        mx.eval(affine)
+        return affine
+
+
+class _Stream:
+    """Advance lazy layers through the depth axis, keeping only planes still to be read.
+
+    A convolution computes its new output planes from its inputs' planes widened by
+    its padding, clipped at the volume edge, then drops the widened outputs, so the
+    retained planes see the same neighbors and boundary padding as in the whole
+    volume. Its residual is read over the same widened planes. Each layer computes
+    each plane once and keeps, between steps, only the planes its readers revisit.
+    """
+
+    def __init__(self, layers: _SlabLayers, target: _Node) -> None:
+        self.layers = layers
+        self.mx = layers.mx
+        self.target = target
+        self.readers: dict[_Node, list[_Conv]] = {}
+        self.ends: dict[_Node, int] = {}
+        for node in _topological(target):
+            self.ends[node] = 0
+            self.readers.setdefault(node, [])
+            if isinstance(node, _Conv):
+                for child in _inputs(node):
+                    self.readers.setdefault(child, []).append(node)
+        self.planes: dict[_Node, tuple[int, Array]] = {}
+        self.hold = 0
+
+    def window(self, node: _Node, lo: int, hi: int) -> tuple[int, Array]:
+        """Return the first plane and the computed planes covering ``[lo, hi)``."""
+        if isinstance(node, _Source):
+            return lo, self.mx.contiguous(node.array[:, :, lo:hi])
+        return self.planes[node]
+
+    def read(self, node: _Node, lo: int, hi: int) -> Array:
+        """Return computed planes ``[lo, hi)`` of ``node`` as a contiguous array."""
+        start, value = self.window(node, lo, hi)
+        if lo == start and hi - lo == int(value.shape[2]):
+            return value
+        return self.mx.contiguous(value[:, :, lo - start : hi - start])
+
+    def advance(self, node: _Node, stop: int) -> None:
+        """Compute ``node`` through plane ``stop`` (exclusive), clipped to its depth."""
+        mx = self.mx
+        model = self.layers.model
+        depth = self.layers.grid(node)[0]
+        stop = min(stop, depth)
+        lo = self.ends.get(node, 0)
+        if isinstance(node, _Source) or lo >= stop:
+            return
+        if isinstance(node, _Upsample):
+            first = max(0, (lo - 1) // 2)
+            last = min(int(node.latent.shape[2]), stop // 2 + 1)
+            y = model.upsample_conv(mx.contiguous(node.latent[:, :, first:last]), node.key)
+            new = y[:, :, lo - 2 * first : stop - 2 * first]
+        else:
+            tile = (max(0, lo - node.padding), min(depth, stop + node.padding))
+            for child in _inputs(node):
+                self.advance(child, tile[1])
+            x = self.read(node.x, *tile)
+            skip = self.read(node.residual, *tile) if node.residual is not None else None
+            y = model.convolve_slab(
+                x, node.key, padding=node.padding,
+                affine=self.layers.affines.get(node) if node.norm is not None else None,
+                residual=skip,
+            )
+            del x, skip
+            new = y if tile == (lo, stop) else y[:, :, lo - tile[0] : stop - tile[0]]
+        del y
+        self.ends[node] = stop
+        kept = self.planes.get(node)
+        if kept is None or int(kept[1].shape[2]) == 0:
+            self.planes[node] = (lo, mx.contiguous(new))
+        else:
+            self.planes[node] = (kept[0], mx.concatenate([kept[1], new], axis=2))
+        del new, kept
+        mx.eval(self.planes[node][1])
+        for child in _inputs(node):
+            self._trim(child)
+
+    def first_needed(self, node: _Node) -> int:
+        """First plane of ``node`` that a later step reads."""
+        return min(
+            [max(0, self.ends[reader] - reader.padding) for reader in self.readers[node]]
+            + ([self.hold] if node is self.target else [])
         )
+
+    def release(self, start: int) -> None:
+        """Let the target drop planes before ``start``, which the caller has read."""
+        self.hold = start
+        self._trim(self.target)
+
+    def _trim(self, node: _Node) -> None:
+        kept = self.planes.get(node)
+        if kept is None:
+            return
+        keep = self.first_needed(node)
+        start, value = kept
+        if keep > start:
+            value = self.mx.contiguous(value[:, :, keep - start :])
+            self.mx.eval(value)
+            self.planes[node] = (keep, value)

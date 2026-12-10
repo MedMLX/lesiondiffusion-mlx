@@ -124,6 +124,7 @@ class Arguments(argparse.Namespace):
     linet_steps: int | None
     sampler: str
     decoder_mode: str
+    vq_mode: str
     bbox_size_mm: list[float] | None
     seed: int
     output_region: str
@@ -148,6 +149,7 @@ def main() -> None:
     parser.add_argument("--linet-steps", type=int, help="Override LINet's shared --steps count")
     parser.add_argument("--sampler", choices=("ddim", "dpmpp_2m"), default="ddim")
     parser.add_argument("--decoder-mode", choices=("reference", "scaled_fp16"), default="reference")
+    parser.add_argument("--vq-mode", choices=("auto", "whole", "slab"), default="auto")
     parser.add_argument("--bbox-size-mm", nargs=3, type=float, help="Default: 30 30 20")
     parser.add_argument("--seed", default=23, type=int)
     parser.add_argument("--output-region", choices=("full", "box", "lesion"), default="lesion")
@@ -194,6 +196,7 @@ def main() -> None:
         "steps_requested": args.steps,
         "sampler": args.sampler,
         "decoder_mode": args.decoder_mode,
+        "vq_mode": args.vq_mode,
         "bbox_size_mm": (args.bbox_size_mm or [30, 30, 20]) if args.lesion_mask is None else None,
         "bbox_center_voxel": (args.center or [80, 80, 64]) if args.lesion_mask is None else None,
         "stage_steps_requested": {
@@ -253,6 +256,7 @@ def main() -> None:
                 linet_diffusion_steps=args.linet_steps,
                 sampler=args.sampler,
                 decoder_mode=args.decoder_mode,
+                vq_mode=args.vq_mode,
                 seed=args.seed,
                 inference_mode=args.inference_mode,
                 output_region=args.output_region,
