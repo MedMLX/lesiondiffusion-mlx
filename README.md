@@ -1,16 +1,18 @@
 <div align="center">
 
-# lesiondiffusion-mlx
+# LesionDiffusion
 
 Add synthetic lesions to CT with native MLX, with controls for organ, size, placement and phenotype.
 
-[![PyPI](https://img.shields.io/pypi/v/lesiondiffusion-mlx)](https://pypi.org/project/lesiondiffusion-mlx/)
-[![Python](https://img.shields.io/pypi/pyversions/lesiondiffusion-mlx)](https://pypi.org/project/lesiondiffusion-mlx/)
+[![PyPI](https://img.shields.io/pypi/v/lesiondiffusion-mlx?color=555555)](https://pypi.org/project/lesiondiffusion-mlx/)
+[![Python](https://img.shields.io/pypi/pyversions/lesiondiffusion-mlx?color=555555)](https://pypi.org/project/lesiondiffusion-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/lesiondiffusion-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.4.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-555555)](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.4.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/lesiondiffusion-mlx)
+[![Hugging Face](https://img.shields.io/badge/Hugging_Face-weights-555555)](https://huggingface.co/MedMLX/lesiondiffusion-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+
+[Model guide](https://medmlx.org/models/lesiondiffusion-mlx/) · [Weights](https://huggingface.co/MedMLX/lesiondiffusion-mlx) · [Original model](https://github.com/HengruiTianSJTU/LesionDiffusion)
 
 <img src="https://raw.githubusercontent.com/MedMLX/lesiondiffusion-mlx/main/docs/showcase.png" alt="Liver, kidney, lung and bladder CT with the target site boxed, and a close-up of each generated lesion" width="100%">
 
