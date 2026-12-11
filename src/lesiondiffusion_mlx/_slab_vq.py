@@ -12,9 +12,9 @@ GroupNorm still uses every spatial position of its group. Before a normalized
 layer runs, one pass over the slabs recomputes its input and reduces it into the
 same per-chunk FP32 partial sums as ``medmlx_core.group_norm.group_norm_affine``,
 in the same order, so the folded affine is bit-identical to the whole-volume one.
-A decoder with five full-resolution GroupNorms therefore makes six slab passes,
-trading convolution work for memory that no longer grows with 96 full-resolution
-channels.
+A decoder with five full-resolution GroupNorms makes six slab passes. When
+memory permits, the next pass starts with one saved slab from the last
+completed residual block or upsampling layer.
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
 # Output voxels per slab. Each intermediate layer adds its depth halo to this.
 _SLAB_VOXELS = 1 << 21
+_CHECKPOINT_BYTES = 1 << 30
 _GROUPS = 16
 # medmlx_core.group_norm reduces each group in CHUNK-value slices with TG threads.
 # Statistics stay bit-identical only while these and the kernels below match it.
@@ -303,6 +304,7 @@ class _SlabLayers:
         self.full = full
         self.affines: dict[_Node, Array] = {}
         self.grids: dict[_Node, tuple[int, int]] = {}
+        self.checkpoint: tuple[_Node, Array] | None = None
 
     # The _VqLayers protocol.
 
@@ -373,6 +375,7 @@ class _SlabLayers:
         self._statistics(x)
         depth, plane = self.grid(x)
         stream = _Stream(self, x)
+        self.checkpoint = None  # Only the final stream still needs the saved planes.
         source = next(
             (node for node in stream.ends if isinstance(node, _Source) and node.array is into),
             None,
@@ -474,11 +477,21 @@ class _SlabLayers:
 
     def _statistics(self, final: _Node) -> None:
         """Fold the whole-grid affine of every pending GroupNorm, inputs first."""
-        for node in _topological(final):
+        nodes = _topological(final)
+        decoder = isinstance(nodes[0], _Upsample)
+        for node in nodes:
             if isinstance(node, _Conv) and node.norm is not None and node not in self.affines:
-                self.affines[node] = self._affine(node.x, node.norm, node.eps)
+                # At a block boundary the skip has been added. A later layer
+                # can resume here without retaining the other residual branch.
+                x = node.x
+                boundary = isinstance(x, _Upsample) or (
+                    isinstance(x, _Conv) and x.residual is not None
+                )
+                self.affines[node] = self._affine(
+                    x, node.norm, node.eps, checkpoint=decoder and boundary,
+                )
 
-    def _affine(self, x: _Node, key: str, eps: float) -> Array:
+    def _affine(self, x: _Node, key: str, eps: float, *, checkpoint: bool) -> Array:
         """Reduce ``x`` slab by slab into the native kernel's per-chunk partials."""
         mx = self.mx
         partial_kernel, affine_kernel = _stat_kernels(mx)
@@ -501,6 +514,16 @@ class _SlabLayers:
             stream.advance(x, end)
             first, tile = stream.window(x, start, end)
             if head is None:
+                if checkpoint:
+                    # Share the evaluated tile itself. Leave room for later
+                    # convolutions and the halo buffers of the remaining layers.
+                    budget = min(
+                        mx.get_memory_limit(),
+                        int(mx.device_info()["max_recommended_working_set_size"]),
+                    )
+                    available = max(0, budget - mx.get_active_memory())
+                    if tile.nbytes <= min(_CHECKPOINT_BYTES, available // 16):
+                        self.checkpoint = x, tile
                 # The first window starts at plane zero and covers the first chunk.
                 head = mx.contiguous(mx.reshape(tile, (channels, -1))[:, :head_size])
                 mx.eval(head)
@@ -577,6 +600,15 @@ class _Stream:
                     self.readers.setdefault(child, []).append(node)
         self.planes: dict[_Node, tuple[int, Array]] = {}
         self.hold = 0
+        if layers.checkpoint is not None:
+            saved, prefix = layers.checkpoint
+            self.planes[saved] = (0, prefix)
+            self.ends[saved] = int(prefix.shape[2])
+            # Walk from readers to inputs. Each earlier layer can skip only
+            # planes before the earliest halo any of its readers still needs.
+            for node in reversed(self.ends):
+                if node is not saved and node is not target:
+                    self.ends[node] = self.first_needed(node)
 
     def window(self, node: _Node, lo: int, hi: int) -> tuple[int, Array]:
         """Return the first plane and the computed planes covering ``[lo, hi)``."""

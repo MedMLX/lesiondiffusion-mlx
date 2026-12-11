@@ -1,19 +1,46 @@
-"""Exact code selection and straight-through arithmetic for native VQ search."""
+"""Exact VQ code selection, straight-through arithmetic and slab reconstruction."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
 
+from lesiondiffusion_mlx import _slab_vq
 from lesiondiffusion_mlx._vq import nearest_codebook4
 from lesiondiffusion_mlx.mlx_model import VqAutoencoder
+from tests._fixture_models import vq_weights
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
 
-    from lesiondiffusion_mlx._typing import Array
+    from lesiondiffusion_mlx._typing import Array, Dtype
+    from tests._fixture_models import ArrayFactory
+
+
+def test_decoder_checkpoint_preserves_partial_slab_halos(
+    mx: MlxRuntime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resume inside a residual block's input range and reconstruct an uneven final slab."""
+    class CountedDecoder(_slab_vq.SlabVqAutoencoder):
+        planes = 0
+
+        def upsample_conv(self, x: Array, key: str) -> Array:
+            self.planes += int(x.shape[2])
+            return super().upsample_conv(x, key)
+
+    weights = vq_weights(13, cast("ArrayFactory[Array, Dtype]", mx), mx.float32)
+    model = CountedDecoder(weights, mx, source_arithmetic=False)
+    latent = mx.array(np.random.default_rng(31).normal(size=(1, 4, 13, 20, 20)).astype(np.float32))
+    monkeypatch.setattr(_slab_vq, "_SLAB_VOXELS", 6 * 40 * 40)
+    cached = np.asarray(model.decode(latent), dtype=np.float32)
+    saved = model.planes
+    model.planes = 0
+    monkeypatch.setattr(_slab_vq, "_CHECKPOINT_BYTES", 0)
+    recomputed = np.asarray(model.decode(latent), dtype=np.float32)
+    np.testing.assert_array_equal(cached.view(np.uint32), recomputed.view(np.uint32))
+    assert saved < model.planes
 
 
 def _nearest_reference(flat: Array, codebook: Array, mx: MlxRuntime) -> tuple[Array, Array]:

@@ -493,7 +493,10 @@ files. Half-resolution layers run on whole arrays. Each full-resolution layer is
 node in a lazy graph that produces axial planes on demand: a convolution reads the
 depth planes its kernel needs from its input's rolling window, and each window keeps
 only the planes that a later reader will revisit. Slabs hold about 2,097,152
-voxels. GroupNorm statistics are accumulated over the streamed planes in the same
+voxels. The decoder reuses the first slab after upsampling or a completed
+residual block when it fits within 1 GiB and one sixteenth of the remaining
+MLX memory budget. Earlier layers resume at the first plane required by a
+reader's halo. GroupNorm statistics are accumulated over the streamed planes in the same
 16,384-value chunks, shifts and merge order as the medmlx-core native GroupNorm
 kernel, so each statistic matches the whole-volume value exactly when whole-volume
 VQ uses that kernel. The padded grid must hold fewer than 715,827,883 voxels. The
