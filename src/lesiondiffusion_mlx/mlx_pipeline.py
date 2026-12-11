@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -70,6 +71,29 @@ def source_crop(mask: HostArray, shape: tuple[int, int, int]) -> tuple[slice, sl
     return slices[0], slices[1], slices[2]
 
 
+@cache
+def _compiled_piecewise_ct(mx: MlxRuntime, *, inverse: bool) -> Callable[[Array], Array]:
+    """Compile the four-knot piecewise CT transform into a single shapeless Metal kernel."""
+    inputs, outputs = (
+        ((0.0, 0.2, 0.8, 1.0), (-1000.0, -200.0, 200.0, 1000.0))
+        if inverse
+        else ((-1000.0, -200.0, 200.0, 1000.0), (0.0, 0.2, 0.8, 1.0))
+    )
+
+    def _transform(array: Array) -> Array:
+        result = mx.array(outputs[0], dtype=mx.float32)
+        for index in range(3):
+            slope = (outputs[index + 1] - outputs[index]) / (inputs[index + 1] - inputs[index])
+            result = mx.where(
+                (array >= inputs[index]) & (array < inputs[index + 1]),
+                slope * (array - inputs[index]) + outputs[index],
+                result,
+            )
+        return mx.where(array >= inputs[-1], outputs[-1], result)
+
+    return cast("Callable[[Array], Array]", mx.compile(_transform, shapeless=True))
+
+
 def piecewise_ct(array: Array, mx: MlxRuntime, *, inverse: bool = False) -> Array:
     """Apply the source's four-knot CT intensity transform on the Metal GPU.
 
@@ -81,20 +105,7 @@ def piecewise_ct(array: Array, mx: MlxRuntime, *, inverse: bool = False) -> Arra
     NaN inputs fall through all comparisons to the lower output endpoint; the
     caller must reject non-finite inputs if preserving missingness is required.
     """
-    inputs, outputs = (
-        ((0.0, 0.2, 0.8, 1.0), (-1000.0, -200.0, 200.0, 1000.0))
-        if inverse
-        else ((-1000.0, -200.0, 200.0, 1000.0), (0.0, 0.2, 0.8, 1.0))
-    )
-    result = mx.full(array.shape, outputs[0], dtype=mx.float32)
-    for index in range(3):
-        slope = (outputs[index + 1] - outputs[index]) / (inputs[index + 1] - inputs[index])
-        result = mx.where(
-            (array >= inputs[index]) & (array < inputs[index + 1]),
-            slope * (array - inputs[index]) + outputs[index],
-            result,
-        )
-    return mx.where(array >= inputs[-1], outputs[-1], result)
+    return _compiled_piecewise_ct(mx, inverse=inverse)(array)
 
 
 def encode_source(model: VqAutoencoder, array: Array, mx: MlxRuntime) -> Array:
