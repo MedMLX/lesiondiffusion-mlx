@@ -11,8 +11,10 @@ import math
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from itertools import pairwise
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, Protocol, Self, cast
+from weakref import proxy
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -789,6 +791,8 @@ class VqAutoencoder(SourceLayers):
             weights, mx, source_arithmetic=source_arithmetic,
             native_kernels=native_kernels, prepack=False,
         )
+        # Cached closures must borrow this stage through a proxy so dropping
+        # the encoder or decoder also releases its weights between stages.
         self._compiled_blocks: dict[tuple[object, ...], Callable[..., Array]] = {}
 
     def _compile_block[**P](
@@ -837,9 +841,10 @@ class VqAutoencoder(SourceLayers):
     def conv(self, x: Array, key: str, *, padding: int = 1, stride: int = 1) -> Array:
         """Apply compiled ``SourceLayers._conv_op`` and evaluate the result."""
         packed = self._packed_weight(key)
+        layers = proxy(self)
 
         def step(inp: Array, p: Array | None) -> Array:
-            return self._conv_op(inp, key, padding=padding, stride=stride, packed=p)
+            return layers._conv_op(inp, key, padding=padding, stride=stride, packed=p)
 
         if not self._nax_uses_single_slab(x, key, packed, padding=padding, stride=stride):
             return self._evaluated(step(x, packed))
@@ -861,8 +866,10 @@ class VqAutoencoder(SourceLayers):
         """Apply compiled ``SourceLayers._upsample_conv_op`` and evaluate the result."""
         packed = self._packed_weight(key)
 
+        layers = proxy(self)
+
         def step(inp: Array, p: Array | None) -> Array:
-            return self._upsample_conv_op(inp, key, packed=p)
+            return layers._upsample_conv_op(inp, key, packed=p)
 
         if not self._nax_uses_single_slab(x, key, packed, upsample=True):
             return self._evaluated(step(x, packed))
@@ -885,11 +892,12 @@ class VqAutoencoder(SourceLayers):
     ) -> Array:
         """Apply compiled ``SourceLayers._norm_silu_conv_op`` and evaluate once."""
         packed = self._packed_weight(conv_key)
+        layers = proxy(self)
 
         def step(
             inp: Array, p: Array | None, sh: Array | None, res: Array | None
         ) -> Array:
-            return self._norm_silu_conv_op(
+            return layers._norm_silu_conv_op(
                 inp,
                 norm_key,
                 conv_key,
@@ -932,17 +940,19 @@ class VqAutoencoder(SourceLayers):
             packed = self._packed_weight(key + ".conv2")
             shortcut_packed = self._packed_weight(shortcut_key)
 
+            layers = proxy(self)
+
             def tail(
                 hidden: Array, skip: Array, p: Array | None, sp: Array | None
             ) -> Array:
-                return self._norm_silu_conv_op(
+                return layers._norm_silu_conv_op(
                     hidden,
                     key + ".norm2",
                     key + ".conv2",
                     groups=16,
                     eps=1e-6,
                     packed=p,
-                    residual=self._conv_op(skip, shortcut_key, padding=0, packed=sp),
+                    residual=layers._conv_op(skip, shortcut_key, padding=0, packed=sp),
                 )
 
             if not self._nax_uses_single_slab(h, key + ".conv2", packed):
@@ -972,10 +982,11 @@ class VqAutoencoder(SourceLayers):
     def downsample(self, x: Array, key: str) -> Array:
         """Pad the upper edge of each axis before the valid stride-two convolution."""
         packed = self._packed_weight(key)
+        layers = proxy(self)
 
         def step(inp: Array, p: Array | None) -> Array:
-            return self._conv_op(
-                self.mx.pad(inp, [(0, 0), (0, 0), (0, 1), (0, 1), (0, 1)]),
+            return layers._conv_op(
+                layers.mx.pad(inp, [(0, 0), (0, 0), (0, 1), (0, 1), (0, 1)]),
                 key,
                 padding=0,
                 stride=2,
@@ -1102,7 +1113,8 @@ class BiomedTextEncoder(SourceLayers):
             native_kernels=native_kernels,
             prepack=prepack,
         )
-        self._compiled_forward = mx.compile(self._forward)
+        owner = cast("Self", proxy(self))
+        self._compiled_forward = mx.compile(partial(type(self)._forward, owner))
 
     def _forward(self, token_ids: Array) -> Array:
         """Graph-pure BiomedCLIP forward pass over token ids."""

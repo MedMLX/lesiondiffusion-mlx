@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 import json
 import os
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -161,6 +162,17 @@ def test_vq_reference(dtype_name: str, mx: MlxRuntime) -> None:
     assert_bits(model.quantize(z, chunk_size=3), fixture["quantized"])
     assert_numerical(model.decode(z), fixture["decoded"])
     assert_numerical(model.decode(z, quantize=False), fixture["decoded_unquantized"])
+    owner = weakref.ref(model)
+    del model
+    assert owner() is None
+
+
+def test_compiled_text_encoder_releases_its_weights(mx: MlxRuntime) -> None:
+    """The cached graph must not keep a finished text stage alive."""
+    model = BiomedTextEncoder({"weight": mx.ones((1,))}, mx)
+    weight = weakref.ref(model.weights["weight"])
+    del model
+    assert weight() is None
 
 
 @pytest.fixture(scope="module")
