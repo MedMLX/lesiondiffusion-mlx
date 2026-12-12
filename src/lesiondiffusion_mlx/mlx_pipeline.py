@@ -37,6 +37,19 @@ def source_to_ras(array: HostArray) -> HostArray:
     return np.ascontiguousarray(array.transpose(2, 1, 0)[::-1])
 
 
+def foreground_box(mask: HostArray) -> tuple[slice, slice, slice] | None:
+    """Find a 3-D mask's tight bounds without allocating coordinates per voxel."""
+    box = [slice(None)] * 3
+    # Start with contiguous planes, then scan only the remaining foreground box.
+    for axis in sorted(range(3), key=lambda i: abs(mask.strides[i]), reverse=True):
+        others = tuple(i for i in range(3) if i != axis)
+        occupied = np.flatnonzero(np.any(mask[tuple(box)], axis=others))
+        if not occupied.size:
+            return None
+        box[axis] = slice(int(occupied[0]), int(occupied[-1]) + 1)
+    return box[0], box[1], box[2]
+
+
 def source_crop(mask: HostArray, shape: tuple[int, int, int]) -> tuple[slice, slice, slice]:
     """Return the fixed-size crop centered on a mask's bounding box, in source axes.
 
@@ -54,12 +67,12 @@ def source_crop(mask: HostArray, shape: tuple[int, int, int]) -> tuple[slice, sl
         ModelExecutionError: If ``mask`` is empty.
         InvalidInputError: If any volume axis is shorter than the crop.
     """
-    points = np.argwhere(mask)
-    if points.size == 0:
+    box = foreground_box(mask)
+    if box is None:
         raise ModelExecutionError("LesionDiffusion cannot crop an empty lesion mask")
     slices: list[slice] = []
     for axis, requested in enumerate(shape):
-        center = int((points[:, axis].min() + points[:, axis].max()) // 2)
+        center = (box[axis].start + box[axis].stop - 1) // 2
         length = mask.shape[axis]
         if length < requested:
             raise InvalidInputError(

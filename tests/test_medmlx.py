@@ -18,7 +18,7 @@ from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecu
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.volumes import read_volume, write_volume
 
-from lesiondiffusion_mlx import medmlx
+from lesiondiffusion_mlx import _geometry, medmlx
 from lesiondiffusion_mlx._arrays import BoolArray, FloatArray, HostArray, NumericArray
 from lesiondiffusion_mlx.medmlx import run
 from lesiondiffusion_mlx.mlx_model import UnetConfig, VqAutoencoder, nax_available
@@ -66,6 +66,20 @@ def test_upstream_box_placement(name: str) -> None:
     assert list(result) == recorded[f"center.{name}"].tolist()
     if f"box.{name}" in recorded:
         assert np.array_equal(medmlx.bbox_mask(organ.shape, result, size), recorded[f"box.{name}"])
+
+
+def test_inside_placement_finds_the_only_complete_box() -> None:
+    """An even box includes both endpoints in the source's containment test."""
+    organ = np.zeros((29, 31, 34), dtype=bool)
+    organ[2:25, 3:26, 6:29] = True
+    center = medmlx.resolve_bbox_center(
+        organ_mask=organ,
+        bbox_size=(22, 22, 22),
+        placement="inside_parenchyma",
+        requested_center=None,
+        seed=23,
+    )
+    assert center == (13, 14, 17)
 
 
 def test_upstream_threshold_selection() -> None:
@@ -653,6 +667,33 @@ def test_auto_vq_mode_streams_grids_beyond_the_working_set() -> None:
     ):
         with pytest.raises(InvalidInputError, match="vq_mode='whole'"):
             medmlx.select_vq_mode(unstreamable, full, runtime)
+
+
+def test_lesion_box_preserves_even_bounds_on_flipped_grid() -> None:
+    """Keep an odd extent touching the image boundary in reversed, strided input."""
+    mask = np.zeros((20, 15, 26), dtype=bool)
+    mask[0:5, 3:8, 17:26] = True
+    assert _geometry.lesion_box(mask[::-1, :, ::-1]) == ((17, 5, 5), (6, 6, 10))
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [(0, "no lesion voxels"), (1, "2 components"), (2, "binary"), (-1, "non-negative")],
+)
+def test_supplied_lesion_validation(
+    value: int, message: str, scan: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """Preserve label range and six-connected component checks on a supplied scan."""
+    reference, ct = _geometry.load_standardized_ct(scan[0])
+    reference, _ = _geometry.pad_to_even(reference, ct, mode="edge")
+    lesion = np.zeros(reference.shape, dtype=np.int16)
+    lesion[1, 1, 1] = lesion[2, 2, 2] = value
+    path = tmp_path / "lesion.nii.gz"
+    write_volume(path, lesion, reference.affine, dtype=np.int16)
+    with pytest.raises(InvalidInputError, match=message):
+        _geometry.prepare_lesion_mask(
+            reference=reference, supplied_mask=path, organ_mask=lesion > 0
+        )
 
 
 class _Draw(TypedDict):

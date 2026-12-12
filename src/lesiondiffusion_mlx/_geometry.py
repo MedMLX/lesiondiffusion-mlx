@@ -20,7 +20,13 @@ from lesiondiffusion_mlx._options import (
     check_box_source,
     source_organ_label,
 )
-from lesiondiffusion_mlx.mlx_pipeline import LINET_CROP, LMNET_CROP, ras_to_source, source_crop
+from lesiondiffusion_mlx.mlx_pipeline import (
+    LINET_CROP,
+    LMNET_CROP,
+    foreground_box,
+    ras_to_source,
+    source_crop,
+)
 
 _RAS_AXCODES: Final = "RAS"
 _LABEL_RANGE_ERRORS: Final = {
@@ -300,9 +306,13 @@ def load_label_map(
     """Load an integer label map onto ``reference``'s grid (nearest-neighbor, zero-padded)."""
     volume = read_volume(supplied_mask, role=f"{role} NIfTI", dtype=None)
     data = cast(NumericArray, volume.data)
-    if not np.all(np.isfinite(data)):
-        raise InvalidInputError(f"LesionDiffusion {role} contains non-finite values")
-    values = np.unique(data)
+    if data.dtype.kind in "biu":
+        # Integer maps need only a range check. Avoid sorting an entire volume.
+        values = np.asarray([data.min(initial=0), data.max(initial=0)])
+    else:
+        if not np.all(np.isfinite(data)):
+            raise InvalidInputError(f"LesionDiffusion {role} contains non-finite values")
+        values = np.unique(data)
     if np.any(values < 0) or np.any(values != np.floor(values)):
         raise InvalidInputError(f"{role.capitalize()} labels must be non-negative integers")
     if np.any(values > max_label):
@@ -333,12 +343,13 @@ def prepare_organ_mask(
     data = load_label_map(
         reference, supplied_mask, "organ mask", max_label=1, resampling=resampling
     )
-    positive = np.unique(data[data > 0])
-    if len(positive) != 1:
+    # Labels are already restricted to 0 and 1 before nearest-neighbor resampling.
+    organ = data > 0
+    if not np.any(organ):
         raise InvalidInputError(
             "Organ mask must contain exactly one foreground label; multi-label maps are ambiguous"
         )
-    return data > 0, provenance
+    return organ, provenance
 
 
 def prepare_lesion_mask(
@@ -356,27 +367,30 @@ def prepare_lesion_mask(
         reference, supplied_mask, "lesion mask", max_label=1, resampling=resampling
     )
     lesion = data > 0
-    if not np.any(lesion):
+    box = foreground_box(lesion)
+    if box is None:
         raise InvalidInputError(
             "Lesion mask contains no lesion voxels (label 1) after standardization to RAS 1 mm"
         )
-    _, components = ndimage.label(lesion)
+    # Outside the box every voxel is background, so connectivity is unchanged.
+    crop = lesion[box]
+    _, components = ndimage.label(crop)
     if components != 1:
         raise InvalidInputError(
             "Lesion mask must be one connected lesion; found "
             f"{components} components after standardization to RAS 1 mm"
         )
-    voxels_inside_organ = int(np.count_nonzero(lesion & organ_mask))
+    voxels_inside_organ = int(np.count_nonzero(crop & organ_mask[box]))
     if voxels_inside_organ == 0:
         raise InvalidInputError(
             "Lesion mask does not overlap the organ mask; place the lesion in the selected organ"
         )
-    require_linet_coverage(ras_to_source(lesion).astype(bool), linet_crop=linet_crop)
+    require_linet_coverage(cast(BoolArray, ras_to_source(lesion)), linet_crop=linet_crop)
     provenance: dict[str, object] = {
         "producer": "supplied_lesion_mask",
         "mask": supplied_mask.as_posix(),
         "binary_label_id": 1,
-        "voxel_count": int(np.count_nonzero(lesion)),
+        "voxel_count": int(np.count_nonzero(crop)),
         "voxels_inside_organ": voxels_inside_organ,
     }
     return lesion, provenance
@@ -392,7 +406,7 @@ def resolve_bbox_center(
     organ: str = "liver",
 ) -> tuple[int, int, int]:
     """Return the box center ``(I, J, K)`` in voxels, as upstream preprocessing places it."""
-    from scipy.ndimage import binary_erosion
+    from scipy.ndimage import binary_erosion, minimum_filter
 
     if requested_center is not None:
         if bbox_slices(requested_center, bbox_size, organ_mask.shape) is None:
@@ -405,23 +419,40 @@ def resolve_bbox_center(
         region = eroded if placement == "within_lumen" else organ_mask & ~eroded
         if not np.any(region):
             region = organ_mask
-    candidates = np.argwhere(region)
+    # Flat indices follow argwhere's C order. RandomState shuffles the
+    # same number of positions without having to swap coordinate rows.
+    candidates = np.flatnonzero(region)
     if not len(candidates):
         raise InvalidInputError("No organ voxels available for box placement")
     half = np.asarray(bbox_size) // 2
     center = None
     if organ not in HOLLOW_ORGANS and placement == "inside_parenchyma":
         rng.shuffle(candidates)
-        for candidate in candidates:
+        # Most boxes fit within a few probes. For thin organs, test all
+        # remaining centers at once rather than scanning them in Python.
+        probes = candidates[:64]
+        for index in probes:
+            candidate = np.asarray(np.unravel_index(int(index), region.shape))
             low, high = candidate - half, candidate + half
             if np.any(low < 0) or np.any(high >= organ_mask.shape):
                 continue
             if np.all(organ_mask[tuple(slice(a, b + 1) for a, b in zip(low, high, strict=True))]):
                 center = candidate
                 break
+        if center is None and candidates.size > probes.size:
+            # Source includes both endpoints even when a box size is even.
+            footprint = tuple(int(2 * radius + 1) for radius in half)
+            valid = minimum_filter(region, size=footprint, mode="constant")
+            eligible = valid.ravel()[candidates]
+            if np.any(eligible):
+                index = candidates[eligible.argmax()]
+                center = np.asarray(np.unravel_index(int(index), region.shape))
+        if center is None:
+            # The fallback draws from the original order after the shuffle.
+            candidates = np.flatnonzero(region)
     if center is None:
-        candidates = np.argwhere(region)
-        center = candidates[rng.randint(len(candidates))]
+        index = candidates[rng.randint(len(candidates))]
+        center = np.asarray(np.unravel_index(int(index), region.shape))
     center = np.maximum(center, half)
     center = np.minimum(center, np.asarray(organ_mask.shape) - half - 1)
     return int(center[0]), int(center[1]), int(center[2])
@@ -457,9 +488,11 @@ def bbox_mask(
 
 def lesion_box(lesion: BoolArray) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     """Return ``(center, size)`` in voxels of the box a supplied lesion mask defines."""
-    points = np.argwhere(lesion)
-    low = points.min(axis=0) // 2 * 2
-    high = (points.max(axis=0) + 2) // 2 * 2
+    box = foreground_box(lesion)
+    if box is None:
+        raise ValueError("Cannot calculate a bounding box for an empty lesion")
+    low = np.asarray([part.start for part in box]) // 2 * 2
+    high = (np.asarray([part.stop for part in box]) + 1) // 2 * 2
     size = high - low
     center = low + size // 2
     return (
