@@ -199,7 +199,7 @@ _SLAB_CACHE_LIMIT_BYTES: Final = 1 << 30
 _WHOLE_VQ_ACTIVATIONS: Final = 5
 _VQ_CHANNELS: Final = 96
 
-MODEL: Final[dict[str, str | float]] = {
+MODEL: Final[dict[str, object]] = {
     "id": MODEL_ID,
     "label": "LesionDiffusion CT lesion insertion",
     "task": "generation",
@@ -211,6 +211,15 @@ MODEL: Final[dict[str, str | float]] = {
     # README: conditioned mode (the larger of the two modes, with its FP32 VQ decoder),
     # 200 steps, 160x160x128 RAS 1 mm AMOS case 0008 crop.
     "peak_memory_gb": 5.19,
+    "example_arguments": {
+        "image_path": "ct_1mm_ras.nii.gz",
+        "organ_mask_path": "liver_mask.nii.gz",
+        "output_dir": "lesiondiffusion_out",
+        "organ": "liver",
+        "lesion_type": "tumor",
+        "bbox_size_mm": [30, 30, 20],
+        "placement": "inside_parenchyma",
+    },
 }
 
 
@@ -333,7 +342,60 @@ def run(
     output_region: str = DEFAULT_OUTPUT_REGION,
     overwrite: bool = False,
 ) -> RunResult:
-    """Insert one synthetic lesion into a CT and write NIfTI outputs."""
+    """Insert one synthetic lesion into a CT and write NIfTI outputs.
+
+    Supply a lesion size to generate a mask, or a lesion mask to inpaint a
+    known shape. The CT and masks must be finite, axis-aligned volumes that
+    share a grid after reorientation and resampling to 1 mm RAS.
+
+    Args:
+        image_path: 3D CT in Hounsfield units, stored as .nii or .nii.gz.
+        organ_mask_path: Binary NIfTI mask of the target organ (1) and background (0).
+        anatomy_mask_path: Optional 104-label anatomy map for mask generation.
+            Omit when supplying a lesion mask.
+        lesion_mask_path: Binary NIfTI lesion mask to inpaint. The mask determines
+            the box and skips mask generation. Omit both box arguments,
+            anatomy_mask_path and lmnet_diffusion_steps.
+        output_dir: Directory for the synthetic CT and masks, created if missing.
+        weights_path: Folder containing model.safetensors and tokenizer.json.
+            Omit to download the model automatically.
+        organ: Target organ name from SOURCE_ORGAN_LABELS, such as "liver".
+        lesion_type: Nonempty text describing the lesion, such as "tumor".
+        bbox_size_mm: Box dimensions [X, Y, Z] in millimeters, each at least 2.
+            Required for mask generation and incompatible with lesion_mask_path.
+        placement: One of "inside_parenchyma", "protruding_from_parenchyma",
+            "within_lumen" or "wall_thickening".
+        shape: Text describing the lesion shape.
+        density: Text describing lesion attenuation relative to the surrounding tissue.
+        density_variation: Text describing how attenuation varies within the lesion.
+        enhancement: Text describing the contrast phase or enhancement pattern.
+        surface: Text describing the lesion margin.
+        adjacent_relationship: Text describing how the lesion relates to nearby organs.
+        specific_features: Optional text describing other lesion features.
+        bbox_center_voxel: Nonnegative integer [I, J, K] indices on the 1 mm RAS
+            grid. Omit for automatic placement or when supplying a lesion mask.
+        diffusion_steps: Sampling steps for both stages unless overridden per stage.
+            The default preset uses 200.
+        lmnet_diffusion_steps: Step override for mask generation only.
+            Omit when supplying a lesion mask.
+        linet_diffusion_steps: Step override for CT inpainting only.
+        sampler: "ddim" or "dpmpp_2m". Source mode requires "ddim".
+        decoder_mode: "reference" or "scaled_fp16". The latter requires
+            conditioned mode and enabled neural accelerators.
+        vq_mode: "whole" processes the full volume. "slab" streams axial slabs
+            in conditioned mode with the reference decoder. "auto" checks memory
+            and uses slabs if needed and supported.
+        preset: "default" uses DDIM. "fast" requires conditioned mode and defaults
+            to DPM-Solver++ with 10 steps per stage, or 5 inpainting steps with a
+            supplied lesion mask. Explicit sampler and step choices take precedence.
+        seed: Integer sampling seed from 0 through 2**32 - 1.
+        inference_mode: "conditioned" uses the inpainting network's text context.
+            "source" follows the upstream inference configuration.
+        output_region: "full" reconstructs the entire CT. "box" blends the
+            reconstruction into the input near the box. "lesion" applies the
+            change only within 33 voxels of the lesion along each axis.
+        overwrite: Allow replacement of existing outputs.
+    """
     options = parse_options(
         organ=organ,
         lesion_type=lesion_type,
