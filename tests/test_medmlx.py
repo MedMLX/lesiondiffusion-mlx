@@ -38,7 +38,7 @@ save_safe = cast("Callable[[dict[str, HostArray], str], None]", vars(safe_numpy)
 
 TINY_LMNET = UnetConfig(32, 1, (1, 2), (1, 2), 16)
 TINY_LINET = UnetConfig(32, 1, (1, 2), (1, 2), 16, skip_context=True)
-BBOX_MM = (14.0, 14.0, 10.0)
+BBOX_MM = (12.0, 12.0, 8.0)
 RECORDED_CENTERS = [name for name, case in cases.CENTER_CASES.items() if case[3] is None]
 
 
@@ -465,7 +465,13 @@ def test_run_matches_upstream_end_to_end(
     monkeypatch.setattr(medmlx.time, "monotonic_ns", lambda: 0)
     (output / f".lesiondiffusion-{os.getpid()}-0-mask.nii.gz").symlink_to(victim)
 
-    result = run(**_arguments(scan, output, tiny_weights))
+    # The recorded fixture used a 14x14x10 box that the tiny 12x12x8 crop truncates.
+
+    def accept_box(bbox_size: tuple[int, int, int], *, lmnet_crop: tuple[int, int, int]) -> None:
+        """Skip the crop check for the fixture's box."""
+
+    monkeypatch.setattr(_geometry, "require_box_in_lmnet_crop", accept_box)
+    result = run(**_arguments(scan, output, tiny_weights, bbox_size_mm=[14.0, 14.0, 10.0]))
     assert victim.read_bytes() == b"original"
     images = {role: read_volume(path, dtype=None) for role, path in result["outputs"].items()}
     assert set(images) == {"image", "mask", "organ_mask"}
@@ -587,10 +593,10 @@ def test_native_generation_is_finite_and_repeats_its_seed(
     for role, actual in first.items():
         np.testing.assert_array_equal(actual, again[role])
     for record in (details, explicit_details):
-        assert record["lmnet_diffusion_steps"] == record["linet_diffusion_steps"] == 10
+        assert record.get("lmnet_diffusion_steps") == record["linet_diffusion_steps"] == 10
     shortened, short_details = draw("short-linet", linet_steps=2)
     np.testing.assert_array_equal(shortened["mask"], first["mask"])
-    assert short_details["lmnet_diffusion_steps"] == 10
+    assert short_details.get("lmnet_diffusion_steps") == 10
     assert short_details["linet_diffusion_steps"] == 2
     runtime = short_details["generation_spec"]["native_runtime"]
     assert runtime["lmnet_stage"]["diffusion_steps_requested"] == 10
@@ -639,11 +645,21 @@ def test_slab_vq_preserves_full_reconstruction_and_lesion_output(
 
 
 class _WorkingSet:
-    """An MLX stand-in reporting a 16 GB Mac's recommended Metal working set."""
+    """An MLX stand-in for a 16 GB Mac's Metal working set, with or without NAX."""
 
-    @staticmethod
-    def device_info() -> dict[str, int]:
-        return {"max_recommended_working_set_size": 11_453_251_584}
+    class metal:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+    def __init__(self, architecture: str = "applegpu_g14s") -> None:
+        self.architecture = architecture
+
+    def device_info(self) -> dict[str, int | str]:
+        return {
+            "max_recommended_working_set_size": 11_453_251_584,
+            "architecture": self.architecture,
+        }
 
 
 def test_auto_vq_mode_streams_grids_beyond_the_working_set() -> None:
@@ -694,6 +710,70 @@ def test_supplied_lesion_validation(
         _geometry.prepare_lesion_mask(
             reference=reference, supplied_mask=path, organ_mask=lesion > 0
         )
+
+
+def test_auto_vq_mode_estimates_more_activations_without_nax(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A grid that fits with NAX (5 activations per voxel) streams without it (6)."""
+    monkeypatch.delenv("MEDMLX_NAX_CONV", raising=False)
+    monkeypatch.delenv("LESIONDIFFUSION_NAX_CONV", raising=False)
+    grid = (180, 180, 170)
+    options = medmlx.LesionDiffusionOptions(
+        organ="liver", lesion_type="tumor", bbox_size_mm=BBOX_MM, placement="inside_parenchyma"
+    )
+    nax = cast("MlxRuntime", _WorkingSet("applegpu_g17s"))
+    plain = cast("MlxRuntime", _WorkingSet("applegpu_g14s"))
+    if not nax_available(nax):
+        pytest.skip("NAX needs macOS 26.2 or newer")
+    with_nax, nax_selection = medmlx.select_vq_mode(options, grid, nax)
+    without, plain_selection = medmlx.select_vq_mode(options, grid, plain)
+    assert with_nax.vq_mode == "whole" and without.vq_mode == "slab"
+    assert nax_selection is not None and plain_selection is not None
+    assert plain_selection["estimated_whole_vq_gb"] == round(
+        nax_selection["estimated_whole_vq_gb"] * 6 / 5, 1
+    )
+
+
+def _lesion_block(length: int) -> BoolArray:
+    """A source-order (Z, Y, X) lesion that is ``length`` voxels long along X."""
+    lesion = np.zeros((40, 40, 40), dtype=bool)
+    lesion[10:14, 10:14, 4 : 4 + length] = True
+    return lesion
+
+
+def test_generated_lesion_must_fit_linet_window() -> None:
+    """A lesion wider than LINet's crop raises with its extent; one that fits passes."""
+    _geometry.require_linet_coverage(_lesion_block(14), linet_crop=(16, 16, 16))
+    with pytest.raises(InvalidInputError, match=r"Lesion of \(20, 4, 4\) voxels .*16, 16, 16"):
+        _geometry.require_linet_coverage(_lesion_block(20), linet_crop=(16, 16, 16))
+
+
+def test_box_larger_than_lmnet_crop_raises_before_any_model_runs(
+    scan: tuple[Path, Path], tiny_networks: None
+) -> None:
+    """Geometry preparation refuses a box wider than LMNet's crop, naming both sizes."""
+    options = medmlx.LesionDiffusionOptions(
+        organ="liver",
+        lesion_type="tumor",
+        bbox_size_mm=(13.0, 12.0, 8.0),
+        placement="inside_parenchyma",
+        inference_mode="source",
+    )
+    with pytest.raises(InvalidInputError, match=r"box of \(13, 12, 8\) voxels.*\(12, 12, 8\)"):
+        medmlx.prepare_geometry(source=scan[0], supplied_mask=scan[1], options=options)
+
+
+def test_lmnet_steps_are_refused_with_a_supplied_lesion_mask(
+    scan: tuple[Path, Path], tmp_path: Path
+) -> None:
+    """LMNet does not run for a supplied mask, so its step count is an error."""
+    arguments = _arguments(
+        scan, tmp_path / "out", tmp_path, bbox_size_mm=None, lmnet_diffusion_steps=5
+    )
+    arguments.pop("weights_path")
+    with pytest.raises(InvalidInputError, match="omit lmnet_diffusion_steps"):
+        run(**arguments, lesion_mask_path=tmp_path / "lesion.nii.gz")
 
 
 class _Draw(TypedDict):
@@ -864,7 +944,7 @@ def test_dpm_solver_runs_both_conditioned_stages_with_exact_call_counts(
     details = result["details"]
     assert details["sampler"] == "dpmpp_2m"
     assert details["decoder_mode"] == decoder_mode
-    assert details["lmnet_diffusion_steps"] == 3
+    assert details.get("lmnet_diffusion_steps") == 3
     assert details["linet_diffusion_steps"] == 2
     runtime = details["generation_spec"]["native_runtime"]
     if decoder_mode == "scaled_fp16":
@@ -1107,6 +1187,7 @@ def test_run_preset_fast_executes_dpmpp_with_stage_steps(
     assert runtime["linet_stage"]["diffusion_steps_actual"] == (5 if with_mask else 10)
     if with_mask:
         assert runtime["lmnet_stage"]["status"] == "skipped"
+        assert "lmnet_diffusion_steps" not in details
     else:
-        assert details["lmnet_diffusion_steps"] == 10
+        assert details.get("lmnet_diffusion_steps") == 10
         assert runtime["lmnet_stage"]["diffusion_steps_actual"] == 10

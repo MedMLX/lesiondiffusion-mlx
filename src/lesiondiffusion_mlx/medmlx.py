@@ -33,6 +33,7 @@ from lesiondiffusion_mlx._arrays import BoolArray, FloatArray, HostArray, Numeri
 from lesiondiffusion_mlx._geometry import (
     Geometry,
     linet_latent_window,
+    require_linet_coverage,
 )
 from lesiondiffusion_mlx._geometry import (
     StandardizedVolume as StandardizedVolume,
@@ -194,9 +195,12 @@ from lesiondiffusion_mlx.mlx_sampling import (
 
 _SCALED_CACHE_LIMIT_BYTES: Final = 4 << 30
 _SLAB_CACHE_LIMIT_BYTES: Final = 1 << 30
-# The whole-volume VQ peaks at about five full-resolution 96-channel activations:
-# 93.3 GB for FP32 on a 440x440x248 grid.
-_WHOLE_VQ_ACTIVATIONS: Final = 5
+# The whole-volume VQ peaks at about this many full-resolution 96-channel FP32
+# activations. With NAX (M5 Max, "Slab measurements on M5 Max" in docs/technical.md)
+# 93.3 GB on 440x440x248 is 5.1; without it (M1 Max, "Whole-volume stage peaks on
+# M1 Max") 2.31 GB per million voxels is 6.0.
+_WHOLE_VQ_ACTIVATIONS_NAX: Final = 5
+_WHOLE_VQ_ACTIVATIONS: Final = 6
 _VQ_CHANNELS: Final = 96
 
 MODEL: Final[dict[str, object]] = {
@@ -762,7 +766,8 @@ def select_vq_mode(
     if options.vq_mode != "auto":
         return options, None
     half = options.inference_mode == "source" or options.decoder_mode == "scaled_fp16"
-    estimate = _WHOLE_VQ_ACTIVATIONS * math.prod(shape) * _VQ_CHANNELS * (2 if half else 4)
+    activations = _WHOLE_VQ_ACTIVATIONS_NAX if nax_available(mx) else _WHOLE_VQ_ACTIVATIONS
+    estimate = activations * math.prod(shape) * _VQ_CHANNELS * (2 if half else 4)
     working_set = int(mx.device_info()["max_recommended_working_set_size"])
     selection: VqSelection = {
         "requested": "auto",
@@ -891,11 +896,6 @@ def _run_result(
         "seed": options.seed,
         "preset": options.preset,
         "diffusion_steps": default_steps,
-        "lmnet_diffusion_steps": (
-            default_steps
-            if options.lmnet_diffusion_steps is None
-            else options.lmnet_diffusion_steps
-        ),
         "linet_diffusion_steps": (
             default_steps
             if options.linet_diffusion_steps is None
@@ -931,6 +931,12 @@ def _run_result(
         "requires_human_review": True,
         "warning": WARNING,
     }
+    if geometry.lesion_mask is None:
+        details["lmnet_diffusion_steps"] = (
+            default_steps
+            if options.lmnet_diffusion_steps is None
+            else options.lmnet_diffusion_steps
+        )
     artifacts = {
         "image": artifact(kind="synthetic_image", coordinate_space="image_physical", units="HU"),
         "mask": artifact(
@@ -1000,6 +1006,7 @@ def run_native_pipeline(
         lesion, lm_stage = _run_lmnet(
             organ, bbox, options, lm_attributes, directory, tokenizer_path, mx, anatomy=anatomy
         )
+        require_linet_coverage(lesion, linet_crop=LINET_CROP)
     else:
         lm_attributes = {}
         lesion = ras_to_source(lesion_mask_ras).astype(bool)

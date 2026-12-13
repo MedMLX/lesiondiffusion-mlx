@@ -131,7 +131,7 @@ class RunDetails(TypedDict):
     seed: int
     preset: str
     diffusion_steps: int
-    lmnet_diffusion_steps: int
+    lmnet_diffusion_steps: NotRequired[int]
     linet_diffusion_steps: int
     sampler: str
     decoder_mode: str
@@ -422,6 +422,11 @@ def parse_options(
         bbox_center_voxel=bbox_center_voxel,
         lesion_mask_supplied=lesion_mask_supplied,
     )
+    if lesion_mask_supplied and lmnet_diffusion_steps is not None:
+        raise InvalidInputError(
+            "LesionDiffusion skips LMNet when lesion_mask_path is supplied; "
+            "omit lmnet_diffusion_steps"
+        )
     size: tuple[float, float, float] | None = None
     if bbox_size_mm is not None:
         if isinstance(bbox_size_mm, str | bytes) or not isinstance(bbox_size_mm, Sequence):

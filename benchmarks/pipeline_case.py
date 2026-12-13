@@ -152,7 +152,7 @@ def _case(variant: str) -> dict[str, object]:
                 bbox_center_voxel=center if lesion is None else None,
                 placement="inside_parenchyma",
                 diffusion_steps=steps,
-                lmnet_diffusion_steps=lmnet_steps,
+                lmnet_diffusion_steps=lmnet_steps if lesion is None else None,
                 linet_diffusion_steps=linet_steps,
                 sampler=sampler,
                 decoder_mode=decoder_mode,

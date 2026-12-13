@@ -113,9 +113,22 @@ def require_linet_coverage(
         )
     window = linet_latent_window(lesion, linet_crop=linet_crop)
     if np.count_nonzero(latent[window]) != np.count_nonzero(latent):
+        points = np.argwhere(lesion)
+        extent = tuple(int(size) for size in (points.max(axis=0) - points.min(axis=0) + 1)[::-1])
         raise InvalidInputError(
-            "Lesion mask must fit LINet's inpainting crop of "
-            f"{linet_crop[::-1]} voxels (RAS X, Y, Z)"
+            f"Lesion of {extent} voxels (RAS X, Y, Z) on the 1 mm grid does not fit "
+            f"LINet's inpainting crop of {linet_crop[::-1]} voxels"
+        )
+
+
+def require_box_in_lmnet_crop(
+    bbox_size: tuple[int, int, int], *, lmnet_crop: tuple[int, int, int] = LMNET_CROP
+) -> None:
+    """Refuse a box, in RAS voxels of the 1 mm grid, larger than LMNet's mask crop."""
+    if any(size > limit for size, limit in zip(bbox_size, lmnet_crop[::-1], strict=True)):
+        raise InvalidInputError(
+            f"LesionDiffusion box of {bbox_size} voxels (RAS X, Y, Z) on the 1 mm grid "
+            f"exceeds LMNet's mask crop of {lmnet_crop[::-1]} voxels; reduce bbox_size_mm"
         )
 
 
@@ -554,6 +567,7 @@ def prepare_geometry(
             for index in range(3)
         )
         bbox_size_voxel = cast(tuple[int, int, int], bbox_size)
+        require_box_in_lmnet_crop(bbox_size_voxel, lmnet_crop=lmnet_crop)
         center = resolve_bbox_center(
             organ_mask=organ_mask,
             bbox_size=bbox_size_voxel,

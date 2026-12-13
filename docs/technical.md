@@ -444,7 +444,12 @@ unset. The inherited unfold/fold branch uses two spatial dimensions.
 The v2 writer converts the decoded CT to NumPy, restores orientation and maps
 intensities back to HU over the entire array. Outside the lesion it writes the VQ
 reconstruction of the surrounding anatomy. The MLX `"full"` output and the
-`raw_image` from the regional modes have the same whole-volume coverage.
+`raw_image` from the regional modes have the same whole-volume coverage. The CT
+intensity transform maps -1000 to 1000 HU onto the VQ's input range and its inverse
+clips to the same interval, so `"full"` and `raw_synthetic_ct.nii.gz` hold values
+clipped to [-1000, 1000] HU: bone above 1000 HU and air below -1000 HU do not
+survive. The `"lesion"` output keeps the input's values outside its changed region,
+and `"box"` outside the box and its feather.
 [Upstream output writer](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/inference/models.py#L310-L323),
 [v2 inference wrapper](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/inference/models.py#L631-L678).
 
@@ -477,7 +482,8 @@ activation, so slab VQ never builds a full-resolution 96-channel feature.
 ### VQ mode selection
 
 `vq_mode="auto"` estimates the whole-volume VQ peak as five 96-channel
-activations on the padded 1 mm grid (four bytes per value, two in source mode or
+activations with NAX (M5 Max table below) and six without it (the M1 Max table, 2.31 GB
+per million voxels) on the padded 1 mm grid (four bytes per value, two in source mode or
 with `scaled_fp16`). It runs whole-volume VQ when the estimate fits
 `max_recommended_working_set_size` from `mx.device_info()`, and slab VQ otherwise.
 When slab VQ is unavailable (source mode or `scaled_fp16`), the run stops with an

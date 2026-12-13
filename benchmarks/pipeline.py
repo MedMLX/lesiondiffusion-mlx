@@ -252,7 +252,7 @@ def main() -> None:
                 else None,
                 placement="inside_parenchyma",
                 diffusion_steps=args.steps,
-                lmnet_diffusion_steps=args.lmnet_steps,
+                lmnet_diffusion_steps=args.lmnet_steps if args.lesion_mask is None else None,
                 linet_diffusion_steps=args.linet_steps,
                 sampler=args.sampler,
                 decoder_mode=args.decoder_mode,

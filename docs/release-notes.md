@@ -1,5 +1,12 @@
 # Release notes
 
+## Unreleased
+
+- A box larger than LMNet's mask crop, and a generated lesion larger than LINet's inpainting crop, now raise `InvalidInputError` with the limit and the size received.
+- `lmnet_diffusion_steps` with `lesion_mask_path` now raises `InvalidInputError`, and `details` omits `lmnet_diffusion_steps` when LMNet did not run.
+- `vq_mode="auto"` estimates six full-resolution activations per voxel without NAX, so it streams slabs earlier on M1 through M4 Macs.
+- The README and technical notes state that `"full"` output and `raw_synthetic_ct.nii.gz` are clipped to [-1000, 1000] HU.
+
 ## 0.4.1
 
 Updates the MLX dependency to [MLX 0.32.5](https://github.com/ml-explore/mlx/releases/tag/v0.32.5).
@@ -9,7 +16,7 @@ Updates the MLX dependency to [MLX 0.32.5](https://github.com/ml-explore/mlx/rel
 Adds low-memory slab reconstruction for large CTs, multi-seed mask previewing without inpainting, and stricter NIfTI mask validation.
 
 ### Highlights
-- **Low-memory reconstruction with `vq_mode="slab"`.** Stages activations in `TMPDIR` or system temp space (requires `inference_mode="conditioned"` and `decoder_mode="reference"`). On M1 Max, a 440×440×248 abdominal CT peaks at 2.81 GB MLX memory (20 diffusion steps) versus 92.4 GB in default mode (200 steps), and `details` records `vq_mode`.
+- **Low-memory reconstruction with `vq_mode="slab"`.** On an M1 Max, a 440×440×248 abdominal CT peaks at 2.81 GB of MLX memory with 20 diffusion steps, against 92.4 GB in default mode with 200 steps. Slab mode needs `inference_mode="conditioned"` and `decoder_mode="reference"` and stages activations in the system temp folder.
 - **Preview multiple lesion masks without inpainting.** `draw_lesion_masks` generates LMNet masks across seeds matching `run`'s `mask` output for that seed and box center. Pass a chosen mask back via `lesion_mask_path`.
 
 ```python
@@ -34,7 +41,13 @@ Adds reusable multi-draw sessions via `load_model()`, fast DPM-Solver++ 2M sampl
 - **Reuse loaded weights across draws.** `load_model()` loads weights once and reuses validated geometry and the encoded CT latent across repeated `model.run(...)` calls for different seeds or phenotype prompts.
 - **Faster DPM-Solver++ 2M sampling.** Pass `sampler="dpmpp_2m"` and set per-stage counts with `lmnet_diffusion_steps` and `linet_diffusion_steps` (source mode continues to use DDIM).
 - **Scaled FP16 decoding on M5-class GPUs.** Set `decoder_mode="scaled_fp16"` on M5-class GPUs with NAX enabled for roughly 0.12 HU average difference (below 0.5 HU max) from the default FP32 decoder.
-- **Faster, lower-memory 10-step runs.** On a 160x160x128 crop (M5 Max), a 10-step `dpmpp_2m` generated-mask run takes 3.5 s warm at 2.60 GB peak MLX memory with `scaled_fp16`, versus 4.7 s at 5.19 GB with the default FP32 decoder.
+
+### Performance
+
+| 10-step `dpmpp_2m` generated-mask run, 160×160×128 crop, M5 Max | FP32 decoder (default) | `scaled_fp16` |
+| --- | ---: | ---: |
+| Warm time | 4.7 s | 3.5 s |
+| Peak MLX memory | 5.19 GB | 2.60 GB |
 
 ### Fixes
 - **Restore previous outputs if publishing fails.** Existing files are restored if publishing new run outputs fails partway.

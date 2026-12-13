@@ -1,8 +1,8 @@
 <div align="center">
 
-# lesiondiffusion-mlx
+# LesionDiffusion
 
-Add synthetic lesions to CT with native MLX, with controls for organ, size, placement and phenotype.
+Add synthetic lesions to CT scans and control their location, size and appearance.
 
 [![PyPI](https://img.shields.io/pypi/v/lesiondiffusion-mlx)](https://pypi.org/project/lesiondiffusion-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/lesiondiffusion-mlx)](https://pypi.org/project/lesiondiffusion-mlx/)
@@ -10,11 +10,13 @@ Add synthetic lesions to CT with native MLX, with controls for organ, size, plac
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.4.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/lesiondiffusion-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
 
-<img src="https://raw.githubusercontent.com/MedMLX/lesiondiffusion-mlx/main/docs/showcase.png" alt="Liver, kidney, lung and bladder CT with the target site boxed, and a close-up of each generated lesion" width="100%">
+<a href="https://medmlx.org/models/lesiondiffusion-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/lesiondiffusion-mlx/main/docs/showcase.png" alt="Liver, kidney, lung and bladder CT with the target site boxed, and a close-up of each generated lesion" width="100%"></a>
 
 <sub>Source CT from [KiTS23](https://kits-challenge.org/kits23/), CC BY-NC-SA 4.0, and [LUNA16](https://zenodo.org/records/3723295), CC BY 4.0.</sub>
+
+[Model guide](https://medmlx.org/models/lesiondiffusion-mlx/) · [Weights](https://huggingface.co/MedMLX/lesiondiffusion-mlx) · [Original model](https://github.com/HengruiTianSJTU/LesionDiffusion)
 
 </div>
 
@@ -88,17 +90,19 @@ downloads them ahead of time. To use your own copy, pass a folder containing
 | `bbox_center_voxel` | Optional `[I, J, K]` box center on the standardized grid; placement is automatic otherwise |
 | `diffusion_steps`, `seed` | Sampling controls; the upstream defaults are 200 and 23 |
 | `lmnet_diffusion_steps`, `linet_diffusion_steps` | Optional stage overrides; each defaults to `diffusion_steps` |
+| `preset` | `"default"` or `"fast"`; `"fast"` selects `dpmpp_2m` with 10 steps per stage, or 5 LINet steps with `lesion_mask_path`, unless given explicitly. Needs conditioned mode |
 | `sampler` | `"ddim"` (default) or `"dpmpp_2m"` in conditioned mode |
 | `decoder_mode` | `"reference"` (default) or `"scaled_fp16"` with conditioned mode and enabled NAX |
-| `vq_mode` | `"auto"` (default), `"whole"` or `"slab"`. Slab mode streams the VQ in memory and needs conditioned mode with the reference decoder; `"auto"` picks it when whole-volume VQ would not fit |
+| `vq_mode` | `"auto"` (default), `"whole"` or `"slab"`. Slab mode streams the VQ in memory and needs conditioned mode with the reference decoder. `"auto"` picks slab when whole-volume VQ would not fit, and raises `InvalidInputError` instead when the run uses source mode or `decoder_mode="scaled_fp16"` |
 | `inference_mode` | `"conditioned"` (default) or `"source"`; see below |
 | `output_region` | `"full"` (default), `"box"` or `"lesion"`; see below |
 | `weights_path` | Optional folder containing `model.safetensors` and `tokenizer.json` |
 | `overwrite` | `False` by default; existing outputs are never replaced |
 
 For repeated seeds or phenotype controls on one supplied lesion outline, load the
-model once. Its `run` takes the same arguments without `weights_path`, the box
-and the anatomy map, and returns what the one-shot call would:
+model once. Its `run` takes the arguments of `run` except `weights_path`, `bbox_size_mm`,
+`bbox_center_voxel`, `anatomy_mask_path` and `lmnet_diffusion_steps`, and requires
+`lesion_mask_path`. It returns what the one-shot call would:
 
 ```python
 from lesiondiffusion_mlx import load_model
@@ -156,37 +160,37 @@ radiomics profiles, bounded control search and a learned context adapter.
 (irregular, hypodense, heterogeneous, non-contrast CT, ill-defined margin). They
 condition the generator but do not guarantee a particular HU contrast or appearance.
 
-**Input geometry**
+### Limits
 
-- The CT and masks must be finite, axis-aligned grids that match after they are
+- **Grid:** The CT and masks must be finite, axis-aligned grids that match after they are
   reoriented and resampled to RAS 1 mm; oblique or sheared grids are refused.
-- They must fit the 64×152×152 mask crop and the 128×128×128 inpainting crop (Z, Y, X);
-  with `lesion_mask_path` only the inpainting crop applies.
-- A supplied lesion mask must be a single connected component that overlaps the organ
-  mask, so split multifocal segmentations first.
-- Mask files must be 3D real-valued NIfTI-1 or NIfTI-2 files. Spatial units of meter
-  or micron are converted to millimeters; any other unit code, a 2D, complex or
-  boolean mask, or another file format raises `InvalidInputError`.
-- The box guides generation, but generated lesions can extend past the box or organ.
-
-**Outputs.** `synthetic_ct.nii.gz` (float32 HU), `lesion_mask.nii.gz` and
-`organ_mask.nii.gz` (uint8) on the standardized grid. The decoder reconstructs the whole
-CT, and that reconstruction does not reproduce the input exactly: away from the lesion
-it shifts attenuation by several HU, by an amount that depends on the volume.
-`output_region` controls how much of it reaches `synthetic_ct.nii.gz`:
+- **Crops:** They must fit the 64×152×152 mask crop and the 128×128×128 inpainting crop
+  (Z, Y, X); with `lesion_mask_path` only the inpainting crop applies. A box larger than
+  the mask crop, or a generated or supplied lesion larger than the inpainting crop, raises
+  `InvalidInputError` with the limit and the size received.
+- **Mask:** A supplied lesion mask must be a single connected component that overlaps the
+  organ mask, so split multifocal segmentations first. Mask files must be 3D real-valued
+  NIfTI-1 or NIfTI-2 files; a 2D, complex or boolean mask, a different unit code or
+  another file format raises `InvalidInputError`.
+- **Units:** Spatial units of meter or micron are converted to millimeters.
+- **Box:** The box guides generation, but generated lesions can extend past the box or organ.
+- **Outputs:** `synthetic_ct.nii.gz` (float32 HU), `lesion_mask.nii.gz` and
+  `organ_mask.nii.gz` (uint8) on the standardized grid. The decoder reconstructs the
+  whole CT at HU clipped to [-1000, 1000], so bone above 1000 HU and air below -1000 HU
+  are not preserved, and values elsewhere shift from the input by an amount that depends
+  on the volume. `output_region` controls how much of that reconstruction reaches
+  `synthetic_ct.nii.gz`; `"box"` and `"lesion"` also write it as `raw_synthetic_ct.nii.gz`.
+- **Return value:** `run` returns `{"outputs": {...}, "artifacts": {...}, "details": {...}}`.
+  The output roles are `image`, `mask` and `organ_mask`, plus `raw_image` for `"box"` and
+  `"lesion"`; `artifacts` describes each file and `details` holds run metadata.
+- **Errors:** Invalid inputs raise `InvalidInputError`; missing or mismatched weights raise
+  `AssetNotReadyError`.
 
 | `output_region` | `synthetic_ct.nii.gz` holds |
 | :--- | :--- |
-| `"full"` (default) | The reconstruction, as upstream writes it, so every voxel can change |
-| `"box"` | The reconstruction over the lesion box, feathered into the input over 6 mm. Tissue inside the box keeps the shift |
-| `"lesion"` | Also decodes the unchanged input, and adds only the difference between the two decodes to the input CT, within 33 voxels of the lesion along each axis. The shift cancels, and voxels farther away are the input unchanged. Use it when the surrounding anatomy should keep its measured values |
-
-`"box"` and `"lesion"` also write the full reconstruction as `raw_synthetic_ct.nii.gz`.
-`run` returns `{"outputs": {...}, "artifacts": {...}, "details": {...}}`. The output
-roles are `image`, `mask` and `organ_mask`, plus `raw_image` for `"box"` and `"lesion"`;
-`artifacts` describes each file and `details` holds run metadata.
-Invalid inputs raise `InvalidInputError`; missing
-or mismatched weights raise `AssetNotReadyError`.
+| `"full"` (default) | The reconstruction, as upstream writes it, clipped to [-1000, 1000] HU, so every voxel can change |
+| `"box"` | The reconstruction over the lesion box, feathered into the input over 6 mm. Tissue inside the box keeps the shift; voxels outside the feather are the input unchanged |
+| `"lesion"` | Also decodes the unchanged input, and adds only the difference between the two decodes to the input CT, within 33 voxels of the lesion along each axis. The shift cancels, and voxels outside that region keep the input's values, including those outside [-1000, 1000] HU. Use it when the surrounding anatomy should keep its measured values |
 
 ### Inference modes
 
