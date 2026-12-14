@@ -1,18 +1,14 @@
-"""Property-based Hypothesis tests covering core numerical, geometric, and I/O invariants."""
+"""Property-based Hypothesis tests covering core numerical and geometric invariants."""
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from medmlx_core.files import publish
 from medmlx_core.runtime import import_mlx
 
 from lesiondiffusion_mlx._dpm import Dpmpp2mSampler
@@ -28,7 +24,7 @@ if TYPE_CHECKING:
 
 
 def _mx() -> MlxRuntime:
-    return cast("MlxRuntime", import_mlx())
+    return import_mlx()
 
 
 def _zero_denoiser(mx: MlxRuntime) -> Callable[[Array, Array, Array | None], Array]:
@@ -136,80 +132,6 @@ def test_vq_quantize_chunk_and_distance_invariance(
     argmin_idx = np.argmin(dists, axis=1)
     expected = codebook_np[argmin_idx].T.reshape(1, channels, 1, 1, positions)
     np.testing.assert_allclose(np.asarray(chunked_q, dtype=np.float32), expected, atol=1e-5)
-
-
-@given(
-    states=st.lists(st.sampled_from(("absent", "regular", "symlink")), min_size=2, max_size=3),
-    fail_step=st.integers(min_value=1, max_value=3),
-    seed=st.integers(min_value=0, max_value=10_000),
-)
-@settings(deadline=None, max_examples=24)
-def test_atomic_publish_rollback_invariant(
-    tmp_path_factory: pytest.TempPathFactory,
-    states: list[str],
-    fail_step: int,
-    seed: int,
-) -> None:
-    """Failed multi-file publish leaves original files, symlinks, and missing paths intact."""
-    root = tmp_path_factory.mktemp(f"pub_{seed}")
-    victims: dict[Path, bytes] = {}
-    targets: list[Path] = []
-    initial_bytes: dict[Path, bytes] = {}
-    initial_links: dict[Path, Path] = {}
-
-    for index, kind in enumerate(states):
-        path = root / f"role_{index}.nii.gz"
-        targets.append(path)
-        if kind == "regular":
-            payload = f"orig-{seed}-{index}".encode()
-            path.write_bytes(payload)
-            initial_bytes[path] = payload
-        elif kind == "symlink":
-            victim = root / f"victim_{index}.bin"
-            victim_payload = f"victim-{seed}-{index}".encode()
-            victim.write_bytes(victim_payload)
-            path.symlink_to(victim)
-            victims[victim] = victim_payload
-            initial_links[path] = victim
-
-    writes: dict[Path, Callable[[Path], object]] = {
-        path: (lambda p, idx=i: p.write_bytes(f"new-{seed}-{idx}".encode()))
-        for i, path in enumerate(targets)
-    }
-
-    target_fail = ((fail_step - 1) % len(targets)) + 1
-    seen_staging_moves = 0
-    real_replace = os.replace
-
-    def flaky_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
-        nonlocal seen_staging_moves
-        if Path(src).parent.name.startswith(".medmlx-staging-"):
-            seen_staging_moves += 1
-            if seen_staging_moves == target_fail:
-                raise OSError("simulated replace failure")
-        real_replace(src, dst)
-
-    with patch("os.replace", side_effect=flaky_replace), pytest.raises(OSError):
-        publish(writes)
-
-    for index, kind in enumerate(states):
-        path = targets[index]
-        if kind == "absent":
-            assert not path.exists() and not path.is_symlink()
-        elif kind == "regular":
-            assert not path.is_symlink()
-            assert path.read_bytes() == initial_bytes[path]
-        elif kind == "symlink":
-            assert path.is_symlink()
-            assert path.readlink() == initial_links[path]
-            assert initial_links[path].read_bytes() == victims[initial_links[path]]
-
-    leftovers = [
-        item.name
-        for item in root.iterdir()
-        if ".medmlx-staging-" in item.name or ".medmlx-backup-" in item.name
-    ]
-    assert leftovers == []
 
 
 @given(

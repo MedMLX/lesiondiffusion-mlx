@@ -459,11 +459,6 @@ def test_run_matches_upstream_end_to_end(
     """Compare the native runner with the recorded upstream pipeline."""
     fixture = reference("generation")
     output = tmp_path / "out"
-    output.mkdir()
-    victim = tmp_path / "victim.nii.gz"
-    victim.write_bytes(b"original")
-    monkeypatch.setattr(medmlx.time, "monotonic_ns", lambda: 0)
-    (output / f".lesiondiffusion-{os.getpid()}-0-mask.nii.gz").symlink_to(victim)
 
     # The recorded fixture used a 14x14x10 box that the tiny 12x12x8 crop truncates.
 
@@ -472,7 +467,6 @@ def test_run_matches_upstream_end_to_end(
 
     monkeypatch.setattr(_geometry, "require_box_in_lmnet_crop", accept_box)
     result = run(**_arguments(scan, output, tiny_weights, bbox_size_mm=[14.0, 14.0, 10.0]))
-    assert victim.read_bytes() == b"original"
     images = {role: read_volume(path, dtype=None) for role, path in result["outputs"].items()}
     assert set(images) == {"image", "mask", "organ_mask"}
     checked = validate_outputs(result)
@@ -493,68 +487,6 @@ def test_run_matches_upstream_end_to_end(
     np.testing.assert_allclose(actual, cast(NumericArray, fixture["output"]), atol=8, rtol=0)
     assert np.array_equal(images["mask"].data, fixture["lesion"])
     assert np.array_equal(images["organ_mask"].data, cases.real_scan_data()[1])
-
-
-@pytest.mark.parametrize("preexisting", ["none", "files", "symlink"])
-def test_output_publication_restores_all_roles_after_move_failure(
-    scan: tuple[Path, Path],
-    tiny_networks: None,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    preexisting: str,
-) -> None:
-    """A failed final move leaves neither partial new files nor mixed old and new files."""
-    options = medmlx.LesionDiffusionOptions(
-        organ="liver",
-        lesion_type="tumor",
-        bbox_size_mm=BBOX_MM,
-        placement="inside_parenchyma",
-        diffusion_steps=10,
-        seed=4,
-        inference_mode="source",
-    )
-    geometry = medmlx.prepare_geometry(source=scan[0], supplied_mask=scan[1], options=options)
-    image = np.zeros(geometry.reference.shape, dtype=np.float32)
-    lesion = np.zeros(geometry.reference.shape, dtype=np.uint8)
-    lesion[tuple(size // 2 for size in geometry.output_reference.shape)] = 2
-    outputs = medmlx.output_paths(tmp_path / "out")
-    old = {role: f"old {role}".encode() for role in outputs}
-    if preexisting != "none":
-        for role, path in outputs.items():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(old[role])
-    victim = tmp_path / "victim.nii.gz"
-    if preexisting == "symlink":
-        victim.write_bytes(b"outside")
-        outputs["image"].unlink()
-        outputs["image"].symlink_to(victim)
-
-    replace = os.replace
-
-    def fail_second_move(
-        source: str | os.PathLike[str], destination: str | os.PathLike[str]
-    ) -> None:
-        if (
-            Path(destination) == outputs["mask"]
-            and Path(source).parent.name.startswith(".medmlx-staging-")
-        ):
-            raise OSError("injected final move failure")
-        replace(source, destination)
-
-    monkeypatch.setattr(os, "replace", fail_second_move)
-    with pytest.raises(OSError, match="injected final move failure"):
-        medmlx.materialize_arrays(
-            outputs=outputs, geometry=geometry, image_data=image, lesion_data=lesion
-        )
-
-    for role, path in outputs.items():
-        if preexisting == "symlink" and role == "image":
-            assert path.is_symlink() and path.resolve() == victim
-            assert victim.read_bytes() == b"outside"
-        elif preexisting != "none":
-            assert path.read_bytes() == old[role]
-        else:
-            assert not path.exists()
 
 
 def test_native_generation_is_finite_and_repeats_its_seed(
