@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import os
 import subprocess
 import sys
 import tempfile
@@ -45,7 +46,7 @@ class ReferenceAdapter(Protocol):
 class RecordingOptions(Protocol):
     source: Path
     reference_adapter: Path
-    ct: Path
+    ct: Path | None
     output: Path
 
 
@@ -75,10 +76,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--reference-adapter", type=Path, required=True)
-    parser.add_argument("--ct", type=Path,
-                        default=Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz")
+    parser.add_argument("--ct", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=Path("work/real-reference"))
     args = cast(RecordingOptions, parser.parse_args())
+    raw_ct = os.environ.get("MEDMLX_TEST_CT")
+    ct_path = args.ct if args.ct is not None else (Path(raw_ct) if raw_ct else None)
+    if ct_path is None:
+        parser.error("Pass --ct or set MEDMLX_TEST_CT")
     revision = subprocess.run(
         ["git", "-C", str(args.source), "rev-parse", "HEAD"],
         check=True, capture_output=True, text=True,
@@ -92,7 +96,7 @@ def main() -> None:
     sys.path[:0] = [str(args.reference_adapter), str(args.source / "pipeline")]
     adapter = cast(ReferenceAdapter, importlib.import_module("_upstream"))
     source = adapter.data_functions(args.source)
-    ct = read_volume(args.ct, dtype=np.float32).data
+    ct = read_volume(ct_path, dtype=np.float32).data
     torch.set_num_threads(1)
     args.output.mkdir(parents=True, exist_ok=True)
     fixtures = Path(__file__).resolve().parents[1] / "tests/fixtures/darwin-arm64"
@@ -146,7 +150,7 @@ def main() -> None:
                 arrays["inverse_output"] = source.img_multi_thresh_normalized(
                     arrays["normalized"], [0, 0.2, 0.8, 1], [-1000, -200, 200, 1000],
                 )
-        arrays["image_source"] = np.asarray("HCC-TACE-Seg HCC_063 contrast CT")
+        arrays["image_source"] = np.asarray("HCC-TACE-Seg contrast CT")
         arrays["torch_version"] = np.asarray(torch.__version__)
         arrays["numpy_version"] = np.asarray(np.__version__)
         np.savez_compressed(args.output / f"{name}.npz", allow_pickle=False, **arrays)

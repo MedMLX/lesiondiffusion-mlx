@@ -186,7 +186,7 @@ def capture_components(directory: Path) -> Generator[dict[str, float]]:
 
 
 def component_case() -> dict[str, object]:
-    """Load one real fixture and model for ``perfkit benchmark call`` setup.
+    """Load one real fixture and model for call-level benchmark setup.
 
     Set ``LESION_BENCH_WEIGHTS`` to the converted weights directory,
     ``LESION_BENCH_FIXTURE`` to a captured safetensors file, and
@@ -260,5 +260,5 @@ def component_case() -> dict[str, object]:
 
 
 def run_component(operation: Callable[[Array], Array], x: Array) -> Array:
-    """Return the measured result so perfkit evaluates completed GPU work."""
+    """Return the measured result so the harness evaluates completed GPU work."""
     return operation(x)

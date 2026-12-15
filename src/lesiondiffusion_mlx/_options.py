@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -49,7 +51,7 @@ SOURCE_ORGAN_LABELS: Final[dict[str, tuple[int, str]]] = {
     name.lower().replace(" ", "_"): (int(label), name)
     for label, name in _REFERENCE["organ_labels"].items()
 }
-HOLLOW_ORGANS = frozenset({"colon", "stomach", "esophagus", "urinary_bladder"})
+HOLLOW_ORGANS = frozenset({"colon", "stomach", "esophagus", "urinary_bladder", "gallbladder"})
 _CAVITY_TEXT = {
     "inside_parenchyma": "within the parenchymal organ",
     "protruding_from_parenchyma": "protruding from the parenchymal organ",
@@ -267,7 +269,7 @@ class LesionDiffusionOptions:
                 schedule = (
                     lesion_diffusion_timesteps if self.sampler == "ddim" else dpm_solver_timesteps
                 )
-                schedule(cast(int, steps))
+                schedule(steps)
             except ValueError as exc:
                 raise InvalidInputError(f"LesionDiffusion {name}: {exc}") from exc
         if not is_integer(self.seed):
@@ -323,6 +325,22 @@ def require_weights(path: PathArg, *, inference_mode: str = DEFAULT_INFERENCE_MO
     return directory
 
 
+_SAFETENSORS_NUMPY_DTYPES: Final[dict[str, str]] = {
+    "BOOL": "bool",
+    "F16": "<f2",
+    "F32": "<f4",
+    "F64": "<f8",
+    "I8": "<i1",
+    "U8": "<u1",
+    "I16": "<i2",
+    "U16": "<u2",
+    "I32": "<i4",
+    "U32": "<u4",
+    "I64": "<i8",
+    "U64": "<u8",
+}
+
+
 def load_stage(
     directory: Path,
     name: str,
@@ -331,15 +349,47 @@ def load_stage(
     dtype: Dtype,
     prefixes: tuple[str, ...] | None = None,
 ) -> dict[str, Array]:
-    """Load one stage from the native safetensors bundle and cast its arrays."""
-    loaded = mx.load(str(directory / "model.safetensors"), format="safetensors")
+    """Load one stage from the native safetensors bundle by header byte ranges and cast."""
+    weights_file = directory / "model.safetensors"
     prefix = name + "."
-    return {
-        key.removeprefix(prefix): value.astype(dtype)
-        for key, value in loaded.items()
-        if key.startswith(prefix)
-        and (prefixes is None or key.removeprefix(prefix).startswith(prefixes))
-    }
+    loaded: dict[str, Array] = {}
+    with weights_file.open("rb") as stream:
+        raw_len = stream.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"Truncated safetensors header length in {weights_file}")
+        (header_len,) = struct.unpack("<Q", raw_len)
+        raw_header = stream.read(header_len)
+        if len(raw_header) != header_len:
+            raise ValueError(f"Truncated safetensors header in {weights_file}")
+        header = cast(dict[str, object], json.loads(raw_header.decode("utf-8")))
+        data_start = 8 + header_len
+        for key, entry in header.items():
+            if key == "__metadata__" or not key.startswith(prefix):
+                continue
+            short_key = key.removeprefix(prefix)
+            if prefixes is not None and not short_key.startswith(prefixes):
+                continue
+            meta = cast(dict[str, object], entry)
+            tensor_dtype = cast(str, meta["dtype"])
+            shape = tuple(int(dim) for dim in cast(list[int], meta["shape"]))
+            start, end = (int(pos) for pos in cast(list[int], meta["data_offsets"]))
+            if start < 0 or end < start:
+                raise ValueError(f"Invalid safetensors byte offsets for {key}: {(start, end)}")
+            stream.seek(data_start + start)
+            payload = stream.read(end - start)
+            if len(payload) != end - start:
+                raise ValueError(f"Truncated safetensors tensor {key} in {weights_file}")
+            if tensor_dtype == "BF16":
+                raw_u16 = np.frombuffer(payload, dtype="<u2").reshape(shape).copy()
+                tensor = mx.array(raw_u16).view(mx.bfloat16)
+            else:
+                np_dtype = _SAFETENSORS_NUMPY_DTYPES.get(tensor_dtype)
+                if np_dtype is None:
+                    raise ValueError(f"Unsupported safetensors dtype {tensor_dtype!r} for {key}")
+                host = np.frombuffer(payload, dtype=np_dtype).reshape(shape).copy()
+                tensor = mx.array(host)
+            loaded[short_key] = tensor.astype(dtype)
+    return loaded
 
 
 def check_box_source(
@@ -447,6 +497,8 @@ def parse_options(
         ):
             raise InvalidInputError("LesionDiffusion bbox_center_voxel must contain I, J, K")
         center = cast(tuple[int, int, int], tuple(cast(Sequence[object], bbox_center_voxel)))
+    if not is_integer(seed):
+        raise InvalidInputError("LesionDiffusion seed must be an integer")
     return LesionDiffusionOptions(
         organ=cast(str, organ),
         lesion_type=cast(str, lesion_type),
@@ -467,7 +519,7 @@ def parse_options(
         decoder_mode=cast(str, decoder_mode),
         vq_mode=cast(str, vq_mode),
         preset=cast(Literal["default", "fast"], preset),
-        seed=cast(int, seed),
+        seed=seed,
         inference_mode=cast(str, inference_mode),
         output_region=cast(str, output_region),
     )
@@ -510,15 +562,17 @@ def lmnet_attributes(
         lm_attributes.pop(key, None)
     if not lm_attributes.get("specific features"):
         lm_attributes.pop("specific features", None)
-    lm_attributes["cavity"] = (
-        (
-            "within the lumen of a hollow organ,"
-            if "stone" in options.lesion_type
-            else "wall thickening,"
-        )
-        if options.organ in {"colon", "urinary_bladder", "esophagus", "gallbladder", "stomach"}
-        else "protruding from the parenchymal organ,"
-    )
+    if options.organ in HOLLOW_ORGANS:
+        if options.placement in {"within_lumen", "wall_thickening"}:
+            lm_attributes["cavity"] = with_comma(_CAVITY_TEXT[options.placement])
+        elif "stone" in options.lesion_type.casefold():
+            lm_attributes["cavity"] = with_comma(_CAVITY_TEXT["within_lumen"])
+        else:
+            lm_attributes["cavity"] = with_comma(_CAVITY_TEXT["wall_thickening"])
+    elif options.placement in {"inside_parenchyma", "protruding_from_parenchyma"}:
+        lm_attributes["cavity"] = with_comma(_CAVITY_TEXT[options.placement])
+    else:
+        lm_attributes["cavity"] = with_comma(_CAVITY_TEXT["inside_parenchyma"])
     return lm_attributes
 
 

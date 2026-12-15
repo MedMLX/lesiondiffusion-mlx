@@ -95,8 +95,9 @@ def test_lesion_output_cancels_reconstruction_offset_and_keeps_distant_input(rea
     """Lesion output adds only the inpainted change; voxels beyond reach keep the input."""
     shift = reach - 3
     shape = tuple(size + 2 * shift for size in (24, 20, 18))
-    default = Path.home() / ".cache" / "medmlx" / "test-data" / "hcc_063_ct.nii.gz"
-    source = os.environ.get("MEDMLX_TEST_CT", str(default))
+    source = os.environ.get("MEDMLX_TEST_CT", "")
+    if not source or not Path(source).is_file():
+        pytest.skip("Set MEDMLX_TEST_CT to a contrast CT volume for bone-clipping checks")
     data = read_volume(source, dtype=np.float32).data
     start = (224 - shift, 330 - shift, 30 - shift)
     original = data[
@@ -577,21 +578,15 @@ def test_slab_vq_preserves_full_reconstruction_and_lesion_output(
 
 
 class _WorkingSet:
-    """An MLX stand-in for a 16 GB Mac's Metal working set, with or without NAX."""
+    """An MLX stand-in for a 16 GB Mac's Metal working set."""
 
     class metal:
         @staticmethod
         def is_available() -> bool:
             return True
 
-    def __init__(self, architecture: str = "applegpu_g14s") -> None:
-        self.architecture = architecture
-
-    def device_info(self) -> dict[str, int | str]:
-        return {
-            "max_recommended_working_set_size": 11_453_251_584,
-            "architecture": self.architecture,
-        }
+    def device_info(self) -> dict[str, int]:
+        return {"max_recommended_working_set_size": 11_453_251_584}
 
 
 def test_auto_vq_mode_streams_grids_beyond_the_working_set() -> None:
@@ -648,16 +643,16 @@ def test_auto_vq_mode_estimates_more_activations_without_nax(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A grid that fits with NAX (5 activations per voxel) streams without it (6)."""
-    monkeypatch.delenv("MEDMLX_NAX_CONV", raising=False)
-    monkeypatch.delenv("LESIONDIFFUSION_NAX_CONV", raising=False)
     grid = (180, 180, 170)
     options = medmlx.LesionDiffusionOptions(
         organ="liver", lesion_type="tumor", bbox_size_mm=BBOX_MM, placement="inside_parenchyma"
     )
-    nax = cast("MlxRuntime", _WorkingSet("applegpu_g17s"))
-    plain = cast("MlxRuntime", _WorkingSet("applegpu_g14s"))
-    if not nax_available(nax):
-        pytest.skip("NAX needs macOS 26.2 or newer")
+    nax = cast("MlxRuntime", _WorkingSet())
+    plain = cast("MlxRuntime", _WorkingSet())
+    def _is_nax(runtime: MlxRuntime) -> bool:
+        return runtime is nax
+
+    monkeypatch.setattr(medmlx, "nax_available", _is_nax)
     with_nax, nax_selection = medmlx.select_vq_mode(options, grid, nax)
     without, plain_selection = medmlx.select_vq_mode(options, grid, plain)
     assert with_nax.vq_mode == "whole" and without.vq_mode == "slab"

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from typing import TypeGuard
 
-def is_integer(value: object) -> bool:
+
+def is_integer(value: object) -> TypeGuard[int]:
     """Recognize integer inputs while excluding booleans."""
     return isinstance(value, int) and not isinstance(value, bool)
 

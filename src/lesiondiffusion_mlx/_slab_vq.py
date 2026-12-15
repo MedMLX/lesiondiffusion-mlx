@@ -26,6 +26,11 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from medmlx_core.errors import InvalidInputError
+from medmlx_core.group_norm import (
+    GROUP_NORM_CHUNK,
+    GROUP_NORM_THREADS,
+    group_norm_affine_from_partials,
+)
 from medmlx_core.nax_conv import nax_conv3d
 
 from lesiondiffusion_mlx.mlx_model import VqAutoencoder, vq_decode_layers, vq_encode_layers
@@ -42,10 +47,6 @@ if TYPE_CHECKING:
 _SLAB_VOXELS = 1 << 21
 _CHECKPOINT_BYTES = 1 << 30
 _GROUPS = 16
-# medmlx_core.group_norm reduces each group in CHUNK-value slices with TG threads.
-# Statistics stay bit-identical only while these and the kernels below match it.
-_CHUNK = 16384
-_THREADS = 256
 
 
 def require_slab_capacity(shape: tuple[int, ...]) -> None:
@@ -93,57 +94,63 @@ if (tid == 0) {
 }
 """
 
-# medmlx_core's affine kernel for batch one, with each group's shift from its head.
-_AFFINE = r"""
-const uint G = dims[0], C = dims[1], SIZE = dims[2], CHUNKS = dims[3], HEAD = dims[4];
-const uint bg = thread_position_in_grid.x;
-if (bg >= G) return;
-float count = 0.0f, mean = 0.0f, m2 = 0.0f;
-for (uint c = 0; c < CHUNKS; c++) {
-  const float n = float(min(uint(CHUNK), uint(SIZE) - c * CHUNK));
-  const float s = partials[(bg * CHUNKS + c) * 2], ss = partials[(bg * CHUNKS + c) * 2 + 1];
-  const float chunk_mean = s / n;
-  const float total = count + n;
-  const float delta = chunk_mean - mean;
-  mean += delta * (n / total);
-  m2 += max(ss - s * chunk_mean, 0.0f) + delta * delta * (count * n / total);
-  count = total;
-}
-mean += float(head[ulong(bg) * (C / G) * HEAD]);
-const float rstd = metal::precise::rsqrt(m2 / count + epsilon[0]);
-for (uint j = 0; j < C / G; j++) {
-  const uint c = bg * (C / G) + j;
-  const float scale = rstd * float(weight[c]);
-  affine[c * 2] = scale;
-  affine[c * 2 + 1] = float(bias[c]) - mean * scale;
-}
-"""
-
-
 @lru_cache(maxsize=1)
-def _stat_kernels(mx: MlxRuntime) -> tuple[MetalKernel, MetalKernel]:
-    return (
-        mx.fast.metal_kernel(
-            name="lesion_vq_slab_group_partial",
-            input_names=["tile", "head", "jobs", "dims"],
-            output_names=["partials"],
-            source=_PARTIAL,
-        ),
-        mx.fast.metal_kernel(
-            name="lesion_vq_slab_group_affine",
-            input_names=["partials", "head", "weight", "bias", "epsilon", "dims"],
-            output_names=["affine"],
-            source=_AFFINE,
-        ),
+def _partial_kernel(mx: MlxRuntime) -> MetalKernel:
+    return mx.fast.metal_kernel(
+        name="lesion_vq_slab_group_partial",
+        input_names=["tile", "head", "jobs", "dims"],
+        output_names=["partials"],
+        source=_PARTIAL,
     )
+
+
+def large_partials_affine(
+    head: Array,
+    partials: Array,
+    weight: Array,
+    bias: Array,
+    *,
+    channels: int,
+    size: int,
+    head_size: int,
+    eps: float,
+    mx: MlxRuntime,
+) -> Array:
+    """Merge chunk partials with float64 count weights when ``size > 2**24`` and unaligned."""
+    chunks = -(-size // GROUP_NORM_CHUNK)
+    width = channels // _GROUPS
+    n_chunk = GROUP_NORM_CHUNK
+    n_prefix = (chunks - 1) * n_chunk
+    n_last = size - n_prefix
+    grouped = mx.reshape(partials, (_GROUPS, chunks, 2))
+    s_pre, ss_pre = grouped[:, :-1, 0], grouped[:, :-1, 1]
+    mean_pre_chunks = s_pre * float(1.0 / n_chunk)
+    mean_pre = mx.mean(mean_pre_chunks, axis=1)
+    m2_pre = mx.sum(mx.maximum(ss_pre - s_pre * mean_pre_chunks, 0.0), axis=1) + float(
+        n_chunk
+    ) * mx.sum(mx.square(mean_pre_chunks - mean_pre[:, None]), axis=1)
+    s_last, ss_last = grouped[:, -1, 0], grouped[:, -1, 1]
+    mean_last = s_last * float(1.0 / n_last)
+    m2_last = mx.maximum(ss_last - s_last * mean_last, 0.0)
+    delta = mean_last - mean_pre
+    anchor = mx.reshape(head, (_GROUPS, width, head_size))[:, 0, 0].astype(mx.float32)
+    mean = mean_pre + float(n_last / size) * delta + anchor
+    m2 = m2_pre + m2_last + float((n_prefix * n_last) / size) * (delta * delta)
+    rstd = mx.rsqrt(m2 * float(1.0 / size) + float(eps))
+    rstd_c = mx.reshape(mx.broadcast_to(rstd[:, None], (_GROUPS, width)), (channels,))
+    mean_c = mx.reshape(mx.broadcast_to(mean[:, None], (_GROUPS, width)), (channels,))
+    scale = rstd_c * weight.astype(mx.float32)
+    offset = bias.astype(mx.float32) - mean_c * scale
+    return mx.reshape(mx.stack([scale, offset], axis=1), (channels * 2,))
 
 
 # Keep the same FP32 affine and precise SiLU as medmlx-core's native GroupNorm.
 # A depth halo can have an unaligned spatial size even when the full group is aligned.
 _APPLY_SILU = r"""
+const uint SPATIAL = dims[0];
 const uint i = thread_position_in_grid.x, c = thread_position_in_grid.y;
 const float scale = affine[c * 2], offset = affine[c * 2 + 1];
-if constexpr (SPATIAL % 4 == 0) {
+if constexpr (ALIGNED4) {
     if (i * 4 >= SPATIAL) return;
     const ulong index = ulong(c) * SPATIAL + i * 4;
     float4 y = float4(*reinterpret_cast<const device vec<T, 4>*>(x + index)) * scale + offset;
@@ -162,7 +169,7 @@ if constexpr (SPATIAL % 4 == 0) {
 def _apply_kernel(mx: MlxRuntime) -> MetalKernel:
     return mx.fast.metal_kernel(
         name="lesion_vq_slab_group_silu",
-        input_names=["x", "affine"],
+        input_names=["x", "affine", "dims"],
         output_names=["out"],
         source=_APPLY_SILU,
     )
@@ -243,26 +250,26 @@ class SlabVqAutoencoder(VqAutoencoder):
         self, x: Array, key: str, *, padding: int, affine: Array | None, residual: Array | None
     ) -> Array:
         """Run the reference convolution with optional global normalization and skip."""
-        if affine is not None:
-            packed = self._packed_weight(key)
-            if packed is not None:
-                # These VQ convolutions have padding one and a learned bias.
-                return self._evaluated(nax_conv3d(
-                    x, packed, self.weights[key + ".bias"], layout="ncdhw", affine=affine,
-                    silu=True, residual=residual, mx=self.mx,
-                ))
         packed = self._packed_weight(key)
+        if affine is not None and packed is not None:
+            # These VQ convolutions have padding one and a learned bias.
+            return self._evaluated(nax_conv3d(
+                x, packed, self.weights[key + ".bias"], layout="ncdhw", affine=affine,
+                silu=True, residual=residual, mx=self.mx,
+            ))
         spatial = math.prod(x.shape[2:])
         channels = int(x.shape[1])
+        aligned4 = spatial % 4 == 0
 
         def slab_step(
             inp: Array, aff: Array | None, p: Array | None, res: Array | None
         ) -> Array:
             if aff is not None:
+                dims = self.mx.array([spatial], dtype=self.mx.uint32)
                 inp = _apply_kernel(self.mx)(
-                    inputs=[inp, aff],
-                    template=[("T", inp.dtype), ("SPATIAL", spatial)],
-                    grid=(spatial // 4 if spatial % 4 == 0 else spatial, channels, 1),
+                    inputs=[inp, aff, dims],
+                    template=[("T", inp.dtype), ("ALIGNED4", aligned4)],
+                    grid=(spatial // 4 if aligned4 else spatial, channels, 1),
                     threadgroup=(256, 1, 1),
                     output_shapes=[tuple(inp.shape)],
                     output_dtypes=[inp.dtype],
@@ -494,17 +501,17 @@ class _SlabLayers:
     def _affine(self, x: _Node, key: str, eps: float, *, checkpoint: bool) -> Array:
         """Reduce ``x`` slab by slab into the native kernel's per-chunk partials."""
         mx = self.mx
-        partial_kernel, affine_kernel = _stat_kernels(mx)
+        partial_kernel = _partial_kernel(mx)
         depth, plane = self.grid(x)
         spatial = depth * plane
         channels = int(self.model.weights[key + ".weight"].shape[0])
         width = channels // _GROUPS
         size = width * spatial
-        chunks = -(-size // _CHUNK)
-        head_size = min(spatial, _CHUNK)
+        chunks = -(-size // GROUP_NORM_CHUNK)
+        head_size = min(spatial, GROUP_NORM_CHUNK)
         # A chunk starting in a slab can end in the next planes of its channel, or
         # wrap into the first values of the next channel, kept as that channel's head.
-        extra = -(-_CHUNK // plane)
+        extra = -(-GROUP_NORM_CHUNK // plane)
         head: Array | None = None
         jobs: list[HostArray] = []
         parts: list[Array] = []
@@ -530,8 +537,8 @@ class _SlabLayers:
             # Each chunk belongs to the slab holding its first value.
             owned = np.concatenate([
                 np.arange(
-                    -(-(index * spatial + start * plane) // _CHUNK),
-                    -(-(index * spatial + stop * plane) // _CHUNK),
+                    -(-(index * spatial + start * plane) // GROUP_NORM_CHUNK),
+                    -(-(index * spatial + stop * plane) // GROUP_NORM_CHUNK),
                     dtype=np.int64,
                 )
                 for index in range(width)
@@ -544,9 +551,13 @@ class _SlabLayers:
                 ]
                 part = partial_kernel(
                     inputs=[tile, head, mx.array(pairs), mx.array(dims, dtype=mx.uint32)],
-                    template=[("T", tile.dtype), ("CHUNK", _CHUNK), ("TG", _THREADS)],
-                    grid=(_THREADS * ids.size, 1, 1),
-                    threadgroup=(_THREADS, 1, 1),
+                    template=[
+                        ("T", tile.dtype),
+                        ("CHUNK", GROUP_NORM_CHUNK),
+                        ("TG", GROUP_NORM_THREADS),
+                    ],
+                    grid=(GROUP_NORM_THREADS * ids.size, 1, 1),
+                    threadgroup=(GROUP_NORM_THREADS, 1, 1),
                     output_shapes=[(ids.size * 2,)],
                     output_dtypes=[mx.float32],
                 )[0]
@@ -560,18 +571,34 @@ class _SlabLayers:
             raise InvalidInputError("LesionDiffusion slab VQ statistics missed a chunk")
         order = mx.array(np.argsort(ids, kind="stable").astype(np.uint32))
         partials = mx.reshape(mx.reshape(mx.concatenate(parts), (-1, 2))[order], (-1,))
-        affine = affine_kernel(
-            inputs=[
-                partials, head, self.model.weights[key + ".weight"],
-                self.model.weights[key + ".bias"], mx.array([eps], dtype=mx.float32),
-                mx.array([_GROUPS, channels, size, chunks, head_size], dtype=mx.uint32),
-            ],
-            template=[("CHUNK", _CHUNK)],
-            grid=(_GROUPS, 1, 1),
-            threadgroup=(_GROUPS, 1, 1),
-            output_shapes=[(channels * 2,)],
-            output_dtypes=[mx.float32],
-        )[0]
+        weight = self.model.weights[key + ".weight"]
+        bias = self.model.weights[key + ".bias"]
+        if size <= 2**24 or size % GROUP_NORM_CHUNK == 0:
+            affine = group_norm_affine_from_partials(
+                head,
+                partials,
+                weight,
+                bias,
+                batch=1,
+                groups=_GROUPS,
+                channels=channels,
+                size=size,
+                anchor_channel_stride=head_size,
+                eps=eps,
+                mx=mx,
+            )
+        else:
+            affine = large_partials_affine(
+                head,
+                partials,
+                weight,
+                bias,
+                channels=channels,
+                size=size,
+                head_size=head_size,
+                eps=eps,
+                mx=mx,
+            )
         mx.eval(affine)
         return affine
 

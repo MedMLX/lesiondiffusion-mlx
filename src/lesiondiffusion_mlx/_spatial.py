@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 
 _UPSAMPLE = r"""
+const uint B = dims[0], C = dims[1], OD = dims[2], OH = dims[3], OW = dims[4];
 uint x = thread_position_in_grid.x;
 uint y = thread_position_in_grid.y;
 uint slice = thread_position_in_grid.z;
@@ -33,7 +34,7 @@ def _upsample_kernel(mx: MlxRuntime) -> MetalKernel:
     """Reuse the kernel object so repeated denoising does not create Metal libraries."""
     return mx.fast.metal_kernel(
         name="lesion_nearest_upsample2",
-        input_names=["values"],
+        input_names=["values", "dims"],
         output_names=["output"],
         source=_UPSAMPLE,
         ensure_row_contiguous=False,
@@ -49,9 +50,9 @@ def upsample_nearest2(x: Array, *, mx: MlxRuntime) -> Array:
     """
     batch, channels, d, h, w = x.shape
     od, oh, ow = 2 * d, 2 * h, 2 * w
+    dims = mx.array([batch, channels, od, oh, ow], dtype=mx.uint32)
     return _upsample_kernel(mx)(
-        inputs=[x],
-        template=[("B", batch), ("C", channels), ("OD", od), ("OH", oh), ("OW", ow)],
+        inputs=[x, dims],
         grid=(ow, oh, batch * channels * od),
         threadgroup=(32, 4, 2),
         output_shapes=[(batch, channels, od, oh, ow)],

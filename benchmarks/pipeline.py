@@ -1,9 +1,9 @@
 """Measure the public NIfTI pipeline with unchanged inference options.
 
-Run this entrypoint under a shared GPU lock (for example ``perfkit gpu lock
-run``). A run includes weight loading, preparation, both diffusion stages,
-decoding, and output writing. The first call is recorded separately from
-subsequent same-process calls; every call still reloads models as ``run`` does.
+Run this entrypoint under a shared GPU lock. A run includes weight loading,
+preparation, both diffusion stages, decoding, and output writing. The first call
+is recorded separately from subsequent same-process calls; every call still reloads
+models as ``run`` does.
 Supply ``--lesion-mask`` to measure LINet without LMNet mask generation.
 Use an external command benchmark to measure interpreter startup as well.
 """

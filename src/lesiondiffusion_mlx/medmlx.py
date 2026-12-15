@@ -75,6 +75,7 @@ from lesiondiffusion_mlx._options import (
     DEFAULT_SEED as DEFAULT_SEED,
 )
 from lesiondiffusion_mlx._options import (
+    HOLLOW_ORGANS,
     LESION_MASK,
     ORGAN_MASK,
     RAW_SYNTHETIC_CT,
@@ -553,18 +554,30 @@ def draw_lesion_masks(
     sampler: str | None = None,
     preset: Literal["default", "fast"] = "default",
     inference_mode: str = DEFAULT_INFERENCE_MODE,
+    placement: str | None = None,
 ) -> list[BoolArray]:
     """Draw LMNet lesion masks for several seeds in one box, without inpainting."""
     if cast(object, bbox_center_voxel) is None:
         raise InvalidInputError("LesionDiffusion mask draws need bbox_center_voxel")
     if isinstance(seeds, str | bytes) or not isinstance(cast(object, seeds), Sequence) or not seeds:
         raise InvalidInputError("LesionDiffusion seeds must be a nonempty sequence")
+    resolved_placement = (
+        placement
+        if placement is not None
+        else (
+            "within_lumen"
+            if organ in HOLLOW_ORGANS and "stone" in lesion_type.casefold()
+            else "wall_thickening"
+            if organ in HOLLOW_ORGANS
+            else "inside_parenchyma"
+        )
+    )
     draws = [
         parse_options(
             organ=organ,
             lesion_type=lesion_type,
             bbox_size_mm=bbox_size_mm,
-            placement="inside_parenchyma",
+            placement=resolved_placement,
             shape=shape,
             density="hypodense lesion",
             density_variation="heterogeneous",
@@ -664,10 +677,14 @@ def _run_paths(
     """Resolve input and output paths and prevent output collisions."""
     source, supplied_mask = _scan_paths(image_path, organ_mask_path)
     anatomy_path = (
-        Path(anatomy_mask_path).expanduser().resolve() if anatomy_mask_path is not None else None
+        input_file("anatomy_mask_path", anatomy_mask_path)
+        if anatomy_mask_path is not None
+        else None
     )
     lesion_path = (
-        Path(lesion_mask_path).expanduser().resolve() if lesion_mask_path is not None else None
+        input_file("lesion_mask_path", lesion_mask_path)
+        if lesion_mask_path is not None
+        else None
     )
     roles: dict[str, str] = {
         "image": SYNTHETIC_CT,
@@ -1257,7 +1274,6 @@ def _run_linet(
     sampler_class = DdimSampler if sampler_name == "ddim" else Dpmpp2mSampler
     sampler = sampler_class(linet.weights["alphas_cumprod"], mx, diffusion_steps)
     actual_steps = len(sampler.timesteps)
-    mx.eval(mask)
     sampling_started = time.perf_counter()
     input_window = latent[selection]
     mx.eval(input_window)
@@ -1284,7 +1300,9 @@ def _run_linet(
             directory, "vq", mx, dtype=mx.float32, prefixes=("quantize.",)
         )["quantize.embedding.weight"]
         decoder = ScaledVqDecoder(
-            load_stage(directory, "vq", mx, dtype=mx.float16, prefixes=decoder_prefixes),
+            load_stage(
+                directory, "vq", mx, dtype=mx.float16, prefixes=("decoder.", "post_quant_conv.")
+            ),
             codebook,
             mx,
         )
@@ -1302,13 +1320,13 @@ def _run_linet(
     reconstruction_reused = prepared is not None and prepared.state.reconstruction is not None
     if options.output_region == "lesion":
         if prepared is not None and prepared.state.reconstruction is not None:
-            reconstruction_ras = prepared.state.reconstruction.copy()
+            reconstruction_ras = prepared.state.reconstruction
         else:
             mx.clear_cache()
             latent[selection] = input_window
             reconstruction_ras = _decode_ct(decoder, latent, decode_dtype, mx)
             if prepared is not None:
-                prepared.state.reconstruction = reconstruction_ras.copy()
+                prepared.state.reconstruction = reconstruction_ras
     decode_elapsed = time.perf_counter() - decode_started
     nax_convolutions += len(decoder.nax_weights)
     lin_stage: dict[str, object] = {
@@ -1386,6 +1404,7 @@ __all__ = [
     "MODEL",
     "LesionDiffusionModel",
     "LesionDiffusionOptions",
+    "draw_lesion_masks",
     "load_model",
     "load_stage",
     "require_weights",

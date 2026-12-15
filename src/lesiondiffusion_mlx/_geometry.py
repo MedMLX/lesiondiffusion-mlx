@@ -94,11 +94,27 @@ def linet_latent_window(
 ) -> tuple[slice, slice, slice]:
     """Return LINet's sampling window on the latent grid for a source-order lesion."""
     crop = source_crop(lesion, linet_crop)
-    return (
-        slice(int(crop[0].start) // 2, int(crop[0].stop) // 2),
-        slice(int(crop[1].start) // 2, int(crop[1].stop) // 2),
-        slice(int(crop[2].start) // 2, int(crop[2].stop) // 2),
-    )
+    latent_box = foreground_box(lesion[::2, ::2, ::2])
+    slices: list[slice] = []
+    for axis, (part, requested) in enumerate(zip(crop, linet_crop, strict=True)):
+        start = int(part.start)
+        if start % 2 != 0:
+            max_start = int(lesion.shape[axis]) - requested
+            candidates = [s for s in (start - 1, start + 1) if 0 <= s <= max_start]
+            if latent_box is not None:
+                lbox = latent_box[axis]
+                fitting = [
+                    s
+                    for s in candidates
+                    if s // 2 <= lbox.start and lbox.stop <= (s + requested) // 2
+                ]
+                if fitting:
+                    candidates = fitting
+            if candidates:
+                start = candidates[0]
+        stop = start + requested
+        slices.append(slice(start // 2, stop // 2))
+    return slices[0], slices[1], slices[2]
 
 
 def require_linet_coverage(
@@ -300,7 +316,7 @@ def load_standardized_ct(
     path: Path, *, resampling: Literal["source", "affine"] = "source"
 ) -> tuple[StandardizedVolume, NumericArray]:
     """Load a finite 3-D NIfTI CT and standardize it to the RAS 1 mm grid (unpadded)."""
-    if not path.name.endswith((".nii", ".nii.gz")):
+    if not path.name.lower().endswith((".nii", ".nii.gz")):
         raise InvalidInputError("LesionDiffusion input must be a .nii or .nii.gz NIfTI")
     volume = read_volume(path, role="input CT NIfTI", dtype=None)
     return standardize_to_ras_1mm(
@@ -562,10 +578,7 @@ def prepare_geometry(
     if supplied_lesion is None:
         size_mm = cast(tuple[float, float, float], options.bbox_size_mm)
         spacing_mm = reference.zooms
-        bbox_size = tuple(
-            int(round(size_mm[index] / spacing_mm[index]))  # noqa: RUF046 - verbatim
-            for index in range(3)
-        )
+        bbox_size = tuple(round(size_mm[index] / spacing_mm[index]) for index in range(3))
         bbox_size_voxel = cast(tuple[int, int, int], bbox_size)
         require_box_in_lmnet_crop(bbox_size_voxel, lmnet_crop=lmnet_crop)
         center = resolve_bbox_center(
@@ -577,9 +590,7 @@ def prepare_geometry(
             organ=options.organ,
         )
         bbox_array = bbox_mask(reference.shape, center, bbox_size_voxel)
-        require_network_crops(
-            reference.shape, (("LMNet", lmnet_crop), ("LINet", linet_crop))
-        )
+        require_network_crops(reference.shape, (("LMNet", lmnet_crop), ("LINet", linet_crop)))
     else:
         require_network_crops(reference.shape, (("LINet", linet_crop),))
         lesion_mask, lesion_source = prepare_lesion_mask(

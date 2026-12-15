@@ -1,4 +1,4 @@
-"""Expose complete NIfTI inference to ``perfkit benchmark call``.
+"""Call-level benchmark target for complete NIfTI inference.
 
 Use ``pipeline_case:case`` as the input factory and ``pipeline_case:run_case``
 as the target. Required environment variables are ``LESION_BENCH_IMAGE``,
@@ -14,7 +14,7 @@ Every call writes into a new temporary directory, cleaned at process exit.
 Set ``LESION_BENCH_EVIDENCE`` to retain a per-process workload description and
 complete development-code patch outside the temporary inference outputs.
 Per-call stage records are collected in memory and written once at process exit.
-Perfkit owns timing, warmup, repeated calls and memory measurements.
+The benchmark runner owns timing, warmup, repeated calls and memory measurements.
 
 For exact endpoint comparison, use ``parity_case`` as the factory and
 ``parity_reference`` / ``parity_candidate`` as the two parity targets. They
@@ -125,7 +125,7 @@ def _case(variant: str) -> dict[str, object]:
         (evidence / "workload.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
         def save_calls() -> None:
-            """Write retained stage records after perfkit has finished timing calls."""
+            """Write retained stage records after benchmark calls finish."""
             (evidence / "calls.json").write_text(json.dumps(calls, indent=2) + "\n")
 
         atexit.register(save_calls)
@@ -203,7 +203,7 @@ def _case(variant: str) -> dict[str, object]:
 
 
 def run_case(pipeline: Callable[[], RunResult]) -> RunResult:
-    """Return the completed pipeline result for perfkit's cold and warm calls."""
+    """Return the completed pipeline result for cold and warm benchmark calls."""
     return pipeline()
 
 

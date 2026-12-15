@@ -216,12 +216,17 @@ def materialize_arrays(
         or lesion_data.shape != geometry.reference.shape
     ):
         raise ModelExecutionError("LesionDiffusion generated arrays differ from the input grid")
-    if output_region == "lesion" and (
-        input_reconstruction is None or input_reconstruction.shape != image_data.shape
-    ):
-        raise ModelExecutionError("LesionDiffusion lesion output needs the input reconstruction")
     if not np.all(np.isfinite(image_data)) or not np.all(np.isfinite(lesion_data)):
         raise ModelExecutionError("LesionDiffusion generated arrays contain non-finite voxels")
+    if output_region == "lesion":
+        if input_reconstruction is None or input_reconstruction.shape != image_data.shape:
+            raise ModelExecutionError(
+                "LesionDiffusion lesion output needs the input reconstruction"
+            )
+        if not np.all(np.isfinite(input_reconstruction)):
+            raise ModelExecutionError(
+                "LesionDiffusion input reconstruction contains non-finite voxels"
+            )
     lesion = (lesion_data[input_grid(geometry.output_reference)] == 2).astype(np.uint8)
     if not np.any(lesion):
         raise ModelExecutionError("LesionDiffusion mask output does not contain lesion label 2")
@@ -265,6 +270,8 @@ def materialize_arrays(
             lesion=lesion_data == 2,
         )
         images = [(localized, "image"), (image_data, "raw_image")]
+    if output_region in {"box", "lesion"} and not np.all(np.isfinite(images[0][0])):
+        raise ModelExecutionError("LesionDiffusion localized output contains non-finite voxels")
     organ = np.where(geometry.organ_mask, geometry.organ_label, 0).astype(np.uint8)
     writes: list[tuple[HostArray, str, type[np.generic]]] = [
         *((data, role, np.float32) for data, role in images),

@@ -1,12 +1,12 @@
-"""VQ comparisons using ``perfkit benchmark call`` and captured real latents.
+"""VQ comparisons using call-level benchmarks and captured real latents.
 
 Set LESION_BENCH_WEIGHTS and LESION_BENCH_FIXTURE as for ``components``.
 ``quantize_case`` compares LESION_BENCH_VARIANT=baseline/fused, with optional
 LESION_BENCH_DTYPE=float32/float16. ``decode_pair_case`` compares
 LESION_BENCH_VARIANT=sequential/sequential-clear/batched and requires a second captured latent in
 LESION_BENCH_SECOND_FIXTURE. Models and inputs are prepared outside timing;
-the first call includes kernel compilation. Return values let perfkit evaluate
-completed GPU work. Use --kwarg chunk_size=1024 (etc.) for a reference chunk sweep.
+the first call includes kernel compilation. Return values ensure the harness
+evaluates completed GPU work. Use --kwarg chunk_size=1024 (etc.) for a reference chunk sweep.
 """
 
 from __future__ import annotations

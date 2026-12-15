@@ -1,4 +1,4 @@
-"""Compare DDIM execution on retained real inputs through perfkit.
+"""Compare DDIM execution on retained real inputs in call-level benchmarks.
 
 Set LESION_BENCH_COMPONENT (lmnet or linet), LESION_BENCH_WEIGHTS and
 LESION_BENCH_FIXTURE, then use ``sampling:sample_case`` as the input factory

@@ -37,7 +37,7 @@ authors = [
   { name = "Alfredo Sandoval Jr." },
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.6,<0.4",
+  "medmlx-core[nifti]>=0.3.7,<0.4",
   "mlx==0.32.5; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.2,<3",
@@ -91,10 +91,10 @@ target-version = "py313"
 
 [tool.ruff.lint]
 extend-select = ["TID251", "TID252"]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "ANN401"]
 
 [tool.pyright]
-include = ["src", "tests", "benchmarks", "typings"]
+include = ["src", "tests", "benchmarks", "scripts", "typings"]
 extraPaths = ["src"]
 pythonVersion = "3.13"
 typeCheckingMode = "strict"

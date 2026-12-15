@@ -23,7 +23,6 @@ if TYPE_CHECKING:
 
 from medmlx_core.flash_attention import flash_attention, flash_eligible
 from medmlx_core.group_norm import (
-    group_norm_affine,
     native_group_norm,
     native_group_norm_eligible,
 )
@@ -33,6 +32,7 @@ from medmlx_core.nax_conv import (
 from medmlx_core.nax_conv import (
     nax_conv3d,
     nax_eligible,
+    nax_group_norm_conv3d,
     nax_single_slab,
     pack_upsample_weight,
     pack_weight,
@@ -355,23 +355,24 @@ class SourceLayers:
             if shift is not None:
                 y = y + shift[:, :, None, None, None]
             return y if residual is None else residual + y
-        x = mx.contiguous(x)
-        affine = group_norm_affine(
-            x,
-            self.weights[norm_key + ".weight"],
-            self.weights[norm_key + ".bias"],
-            groups=groups,
-            eps=eps,
-            mx=mx,
-        )
         out_channels = int(self.weights[conv_key + ".weight"].shape[0])
         bias = self.weights.get(conv_key + ".bias")
         if bias is None:
             bias = mx.zeros((out_channels,), dtype=x.dtype)
         if shift is not None:
             bias = bias.astype(mx.float32) + shift.astype(mx.float32)
-        return nax_conv3d(
-            x, packed, bias, layout="ncdhw", affine=affine, silu=True, residual=residual, mx=mx
+        return nax_group_norm_conv3d(
+            x,
+            self.weights[norm_key + ".weight"],
+            self.weights[norm_key + ".bias"],
+            packed,
+            bias,
+            groups=groups,
+            eps=eps,
+            layout="ncdhw",
+            activation="silu",
+            residual=residual,
+            mx=mx,
         )
 
     def norm_silu_conv(

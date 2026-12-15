@@ -1,4 +1,4 @@
-"""Qualify native FP16 attention with ``perfkit benchmark call`` and ``parity run``.
+"""Qualify native FP16 attention with call-level benchmark and parity entrypoints.
 
 Use ``attention_case`` / ``run_attention`` for isolated attention. Set
 LESION_BENCH_VARIANT=native/padded, LESION_BENCH_LENGTH (default 4096),
@@ -12,7 +12,7 @@ captured LINet inputs. ``denoiser_parity_case`` / ``parity_denoiser`` compare
 the same denoiser inputs with native versus padded attention. Both parity
 comparisons use the existing FP16 model bound: --atol 0.002 --rtol 0.002.
 Models, inputs and conditioning are prepared outside timing; first calls include
-compilation. Timed targets return arrays so perfkit measures completed GPU work.
+compilation. Timed targets return arrays so the harness measures completed GPU work.
 """
 
 from __future__ import annotations
@@ -105,7 +105,7 @@ def attention_case() -> dict[str, object]:
 def run_attention(
     forward: Callable[[Array, Array, Array], Array], q: Array, k: Array, v: Array
 ) -> Array:
-    """Return attention outputs for perfkit's synchronized completion boundary."""
+    """Return attention outputs for the synchronized completion boundary."""
     return forward(q, k, v)
 
 
@@ -208,7 +208,7 @@ def denoiser_case() -> dict[str, object]:
 
 
 def run_denoiser(forward: Callable[[Array, Array], Array], x: Array, timestep: Array) -> Array:
-    """Return the denoiser output so perfkit includes completed GPU work."""
+    """Return the denoiser output so timing includes completed GPU work."""
     return forward(x, timestep)
 
 

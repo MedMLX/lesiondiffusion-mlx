@@ -38,22 +38,26 @@ if (lane == 0) indices[position] = best_index;
 _SEARCH = r"""
 // One SIMD group searches one latent vector. Each lane visits every 32nd
 // code; the final reduction selects the smallest index on equal distances.
+const uint P = dims[0], E = dims[1];
 const uint position = thread_position_in_grid.x / 32;
 const uint lane = thread_index_in_simdgroup;
 if (position >= P) return;
 T best = T(INFINITY);
 uint best_index = 0xffffffffu;
+const ulong z_base = ulong(position) * 4;
 for (uint code = lane; code < E; code += 32) {
+  const ulong c_base = ulong(code) * 4;
   // Match the four-term FP32 GEMM accumulator, then its output rounding.
-  float dot = float(z[position * 4]) * float(codebook[code * 4]);
-  dot = metal::fma(float(z[position * 4 + 1]), float(codebook[code * 4 + 1]), dot);
-  dot = metal::fma(float(z[position * 4 + 2]), float(codebook[code * 4 + 2]), dot);
-  dot = metal::fma(float(z[position * 4 + 3]), float(codebook[code * 4 + 3]), dot);
+  float dot = float(z[z_base]) * float(codebook[c_base]);
+  dot = metal::fma(float(z[z_base + 1]), float(codebook[c_base + 1]), dot);
+  dot = metal::fma(float(z[z_base + 2]), float(codebook[c_base + 2]), dot);
+  dot = metal::fma(float(z[z_base + 3]), float(codebook[c_base + 3]), dot);
   // The array expression rounds the norm sum, scaled product and subtraction
   // separately. Keep these boundaries, especially for FP16 near ties.
 """ + _SEARCH_REDUCE
 
 _SEARCH_GENERAL = r"""
+const uint P = dims[0], E = dims[1], C = dims[2];
 const uint position = thread_position_in_grid.x / 32;
 const uint lane = thread_index_in_simdgroup;
 if (position >= P) return;
@@ -74,7 +78,7 @@ def _search_kernel(mx: MlxRuntime) -> MetalKernel:
     """Compile once; explicit fma handles the dot while other operations stay separate."""
     return mx.fast.metal_kernel(
         name="lesion_vq_nearest4",
-        input_names=["z", "codebook", "z_norm", "codebook_norm"],
+        input_names=["z", "codebook", "z_norm", "codebook_norm", "dims"],
         output_names=["indices"],
         source=_SEARCH,
         header="#pragma clang fp contract(off)\n",
@@ -86,7 +90,7 @@ def _search_general_kernel(mx: MlxRuntime) -> MetalKernel:
     """Compile once for arbitrary channel counts ``C`` without a distance matrix."""
     return mx.fast.metal_kernel(
         name="lesion_vq_nearest_general",
-        input_names=["z", "codebook", "z_norm", "codebook_norm"],
+        input_names=["z", "codebook", "z_norm", "codebook_norm", "dims"],
         output_names=["indices"],
         source=_SEARCH_GENERAL,
         header="#pragma clang fp contract(off)\n",
@@ -104,9 +108,10 @@ def nearest_codebook4(z: Array, codebook: Array, codebook_norm: Array, mx: MlxRu
     """
     z_norm = mx.sum((z * z).astype(mx.float32), axis=1).astype(z.dtype)
     positions = int(z.shape[0])
+    dims = mx.array([positions, int(codebook.shape[0])], dtype=mx.uint32)
     return _search_kernel(mx)(
-        inputs=[z, codebook, z_norm, codebook_norm],
-        template=[("T", z.dtype), ("P", positions), ("E", int(codebook.shape[0]))],
+        inputs=[z, codebook, z_norm, codebook_norm, dims],
+        template=[("T", z.dtype)],
         grid=(positions * 32, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(positions,)],
@@ -121,14 +126,10 @@ def nearest_codebook(z: Array, codebook: Array, codebook_norm: Array, mx: MlxRun
         return nearest_codebook4(z, codebook, codebook_norm, mx)
     z_norm = mx.sum((z * z).astype(mx.float32), axis=1).astype(z.dtype)
     positions = int(z.shape[0])
+    dims = mx.array([positions, int(codebook.shape[0]), channels], dtype=mx.uint32)
     return _search_general_kernel(mx)(
-        inputs=[z, codebook, z_norm, codebook_norm],
-        template=[
-            ("T", z.dtype),
-            ("P", positions),
-            ("E", int(codebook.shape[0])),
-            ("C", channels),
-        ],
+        inputs=[z, codebook, z_norm, codebook_norm, dims],
+        template=[("T", z.dtype)],
         grid=(positions * 32, 1, 1),
         threadgroup=(128, 1, 1),
         output_shapes=[(positions,)],

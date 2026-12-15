@@ -48,7 +48,10 @@ def reference(name: str) -> dict[str, HostArray]:
     if name in {"runner_host", "generation", "vq_float32", "vq_float16", "pipeline"}:
         default = Path(__file__).resolve().parents[1] / "work/real-reference"
         directory = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default)))
-        with np.load(directory / f"{name}.npz", allow_pickle=False) as fixture:
+        path = directory / f"{name}.npz"
+        if not path.is_file():
+            pytest.skip(f"Missing real-reference fixture {path}")
+        with np.load(path, allow_pickle=False) as fixture:
             assert fixture["upstream_revision"].item() == REFERENCE["revision"]
             arrays.update(cast(dict[str, HostArray], dict(fixture)))
     return arrays

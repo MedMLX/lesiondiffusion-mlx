@@ -410,7 +410,7 @@ output remained finite and retained distant anatomy exactly.
 
 ## Default-path parity with the previous release
 
-On a 184×184×52-voxel crop of HCC-TACE HCC_063 (CT, liver and tumor annotation; 0.86×0.86×2.5 mm,
+On a 184×184×52-voxel contrast abdominal CT crop (CT, liver and tumor annotation; 0.86×0.86×2.5 mm,
 resampled to RAS 1 mm) with the released weights, the default call (DDIM, 200 steps, seed 23,
 `output_region="lesion"`, a 30×30×20 mm box inside the liver) wrote bit-identical `image`,
 `raw_image`, `mask` and `organ_mask` arrays on this version and on the preceding release. The
@@ -425,7 +425,7 @@ in decimal GB. It excludes the allocator's free-buffer cache, host preprocessing
 other applications. The earlier 5.19 GB conditioned and 3.46 GB source measurements
 used the AMOS 0008 RAS 160×160×128 crop and 200 diffusion steps on an M5 Max; the
 same conditioned run on the M1 Max reached 7.58 GB (see below). On the full
-440×440×248 grid from HCC_063, the whole-volume conditioned run (DDIM20) peaked at
+440×440×248 full abdominal CT grid, the whole-volume conditioned run (DDIM20) peaked at
 93.3 GB on an M5 Max with MLX 0.32.5 at `caec674`, in two runs.
 
 ### Upstream inference
@@ -459,7 +459,7 @@ The measurements used an M1 Max with 64 GB, macOS 27.2.1, Python 3.13.17,
 MLX 0.32.4, medmlx-core 0.3.0 and the released EMA weights. Each run used
 conditioned inference, `output_region="full"`, DDIM20, seed 23 and a
 30×30×20 mm liver tumor box. The small crop is AMOS 0008. The other crops
-are from HCC-TACE-Seg HCC_063. The box centers were (80, 80, 64),
+are from the same abdominal contrast CT volume. The box centers were (80, 80, 64),
 (121, 120, 87) and (169, 144, 119) on their 1 mm RAS grids.
 
 Stage profiles used one fresh process per crop at `10bac01` with a 1 GiB
@@ -515,7 +515,7 @@ native generation. `"slab"` requires `inference_mode="conditioned"` and
 The runs used an M5 Max with 128 GiB, macOS 27.2, Python 3.13.17, MLX 0.32.5,
 medmlx-core 0.3.6 and the released EMA weights, with conditioned inference,
 `output_region="full"`, DDIM20, seed 23 and a 30×30×20 mm liver tumor box. The
-160×160×128 crop is from HCC_063 with the box at (80, 80, 64). The full HCC_063 run
+160×160×128 crop is from the reference abdominal CT with the box at (80, 80, 64). The full abdominal run
 used the original 512×512×99 CT and liver annotation, standardized by `run` to RAS
 440×440×248 with the box at (321, 198, 175). Each wall time covers a fresh `run`
 call through synchronization, including geometry preparation, weight loading,

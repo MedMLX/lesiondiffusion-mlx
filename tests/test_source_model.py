@@ -177,10 +177,10 @@ def test_vq_encoder_decoder_match_source(oracle: tuple[TorchModule, MlxRuntime])
     ):
         weights.update({prefix + "." + key: value for key, value in mlx_weights(model, mx).items()})
     native = VqAutoencoder(weights, mx)
-    path = Path(os.environ.get(
-        "MEDMLX_TEST_CT",
-        str(Path.home() / ".cache/medmlx/test-data/hcc_063_ct.nii.gz"),
-    ))
+    raw_ct = os.environ.get("MEDMLX_TEST_CT", "")
+    path = Path(raw_ct) if raw_ct else None
+    if path is None or not path.is_file():
+        pytest.skip("Set MEDMLX_TEST_CT to a local test CT volume")
     ct = read_volume(path, dtype=np.float32).data[100:108, 210:222, 55:71]
     x = from_numpy(np.clip(ct / np.float32(1024), -1, 1)[None, None].copy())
     with torch.no_grad():
