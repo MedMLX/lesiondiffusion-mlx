@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lesiondiffusion-mlx"
-version = "0.4.1"
+version = "0.5.0"
 description = "Add synthetic lesions to CT with native MLX, with controls for organ, size, placement and phenotype"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
@@ -38,7 +38,7 @@ authors = [
   { name = "Alfredo Sandoval Jr." },
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.7,<0.4",
+  "medmlx-core[nifti]>=0.3.8,<0.4",
   "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.2,<3",
@@ -49,7 +49,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://medmlx.org"
-Documentation = "https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.4.1/README.md"
+Documentation = "https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.0/README.md"
 Repository = "https://github.com/MedMLX/lesiondiffusion-mlx"
 Issues = "https://github.com/MedMLX/lesiondiffusion-mlx/issues"
 Weights = "https://huggingface.co/MedMLX/lesiondiffusion-mlx"
