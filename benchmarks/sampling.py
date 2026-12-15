@@ -14,10 +14,9 @@ import os
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from medmlx_core.typing import MlxRuntime
 
     from lesiondiffusion_mlx._typing import Array
 
@@ -30,7 +29,7 @@ def sample_case() -> dict[str, object]:
     from lesiondiffusion_mlx.mlx_model import LINET_CONFIG, LMNET_CONFIG, LdmUnet
     from lesiondiffusion_mlx.mlx_sampling import DdimSampler
 
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     stage = os.environ["LESION_BENCH_COMPONENT"]
     iterations = int(os.environ.get("LESION_BENCH_ITERATIONS", "20"))
     if stage not in {"lmnet", "linet"}:

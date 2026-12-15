@@ -607,7 +607,7 @@ def draw_lesion_masks(
             options=options,
         )
         attributes = cast(dict[str, object], cast(list[object], report[str(organ_id)])[2])
-        mx = cast("MlxRuntime", import_mlx())
+        mx = import_mlx()
         organ_source = ras_to_source(geometry.organ_mask).astype(bool)
         anatomy = (
             ras_to_source(geometry.anatomy_mask)
@@ -738,7 +738,7 @@ def _generate(
             if prepared is not None:
                 prepared.state.geometry = geometry
         options, selection = select_vq_mode(
-            options, geometry.source_data.shape, cast("MlxRuntime", import_mlx())
+            options, geometry.source_data.shape, import_mlx()
         )
         spec, stages = _execute_run(geometry, options, directory, outputs, prepared=prepared)
     except MedmlxError:
@@ -829,7 +829,7 @@ def _execute_run(
         options=options,
     )
     attributes = cast(dict[str, object], cast(list[object], report[str(model_label)])[2])
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     stages: dict[str, dict[str, object]] = {}
     with _generation_cache_limit(mx, options) as cache_limit:
         image, reconstruction, mask, facts = run_native_pipeline(

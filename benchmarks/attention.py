@@ -22,7 +22,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -84,7 +84,7 @@ def attention_case() -> dict[str, object]:
     from medmlx_core.flash_attention import flash_eligible
     from medmlx_core.runtime import import_mlx
 
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     native = _variant()
     host_q, host_k, host_v, heads = _host_inputs()
     array = mx.array
@@ -127,7 +127,7 @@ def parity_attention(
     from medmlx_core.flash_attention import flash_eligible
     from medmlx_core.runtime import import_mlx
 
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     array = mx.array
     queries, keys, values = array(q), array(k), array(v)
     if native and not flash_eligible(queries, keys, heads, mx):
@@ -193,7 +193,7 @@ def denoiser_case() -> dict[str, object]:
     """Load a real captured LINet input and the selected compiled denoiser."""
     from medmlx_core.runtime import import_mlx
 
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     native = _variant()
     arrays = mx.load(os.environ["LESION_BENCH_FIXTURE"], format="safetensors")
     forward = _denoiser(
@@ -216,7 +216,7 @@ def denoiser_parity_case() -> dict[str, object]:
     """Export captured LINet inputs to independent reference and candidate workers."""
     from medmlx_core.runtime import import_mlx
 
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     arrays = mx.load(os.environ["LESION_BENCH_FIXTURE"], format="safetensors")
     return {
         "name": f"linet-attention-half-{tuple(arrays['network_input'].shape)}",
@@ -241,7 +241,7 @@ def parity_denoiser(
     from medmlx_core.runtime import import_mlx
 
 
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     array = mx.array
     forward = _denoiser(Path(weights_path), array(context), native=native, mx=mx)
     return np.array(forward(array(x), array(timestep)), dtype=np.float32)

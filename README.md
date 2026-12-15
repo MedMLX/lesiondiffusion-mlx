@@ -151,10 +151,6 @@ masks = draw_lesion_masks(
   decodes in FP32. Measurements are in the
   [technical notes](https://github.com/MedMLX/lesiondiffusion-mlx/blob/main/docs/technical.md).
 
-[LesionControl](https://github.com/MedMLX/lesiondiffusion-mlx/blob/main/research/lesioncontrol/README.md),
-in `research/lesioncontrol` with its own environment, adds reference-conditioned
-radiomics profiles, bounded control search and a learned context adapter.
-
 **Phenotype text.** `shape`, `density`, `density_variation`, `enhancement`, `surface`,
 `adjacent_relationship` and `specific_features` default to the upstream wording
 (irregular, hypodense, heterogeneous, non-contrast CT, ill-defined margin). They

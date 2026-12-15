@@ -106,7 +106,7 @@ def localize_output(
     )
     localized = np.asarray(original, dtype=np.float32).copy()
     if margin_mm > 0 and all(int(b) > int(a) for a, b in zip(low, high, strict=True)):
-        mx = cast("MlxRuntime", import_mlx())
+        mx = import_mlx()
         offsets: list[Array] = []
         for axis in range(3):
             coordinates = np.arange(int(low[axis]), int(high[axis]))

@@ -18,10 +18,10 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from medmlx_core.typing import MlxRuntime
+    pass
 
 
 def main() -> None:
@@ -47,7 +47,7 @@ def main() -> None:
     from lesiondiffusion_mlx.medmlx import load_stage
     from lesiondiffusion_mlx.mlx_model import LINET_CONFIG, LMNET_CONFIG, LdmUnet
 
-    mx = cast("MlxRuntime", import_mlx())
+    mx = import_mlx()
     import mlx.core as native
     from mlx.core.metal import start_capture, stop_capture
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -30,4 +30,4 @@ def mx() -> MlxRuntime:
         pytest.fail("Native runtime probe failed unexpectedly:\n" + completed.stderr)
     from medmlx_core.runtime import import_mlx
 
-    return cast("MlxRuntime", import_mlx())
+    return import_mlx()

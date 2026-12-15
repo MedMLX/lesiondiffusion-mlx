@@ -22,7 +22,6 @@ import numpy as np
 
 if TYPE_CHECKING:
     import mlx.core as mx
-    from medmlx_core.typing import MlxRuntime
 
 
 def main() -> None:
@@ -43,7 +42,7 @@ def main() -> None:
     from lesiondiffusion_mlx.medmlx import load_stage
     from lesiondiffusion_mlx.mlx_model import LINET_CONFIG, LMNET_CONFIG, LdmUnet
 
-    runtime = cast("MlxRuntime", import_mlx())
+    runtime = import_mlx()
     import mlx.core as mx
 
     inputs = runtime.load(str(args.inputs), format="safetensors")
