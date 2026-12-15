@@ -32,10 +32,7 @@ Add synthetic lesions to CT scans and control their location, size and appearanc
 | `lesiondiffusion`, conditioned with `vq_mode="whole"` | 1.7 GB | 93.3 GB | M5 Max, 440×440×248, 1 mm RAS from a 512×512×99 abdominal CT, 20 diffusion steps |
 | `lesiondiffusion`, conditioned with `vq_mode="slab"` | 1.7 GB | 8.16 GB | M5 Max, 440×440×248, 1 mm RAS from a 512×512×99 abdominal CT, 20 diffusion steps |
 
-Whole-volume VQ memory grows with the standardized 1 mm volume. The default
-`vq_mode="auto"` keeps it when its estimate fits the Mac's Metal working set and
-otherwise streams the VQ in axial slabs, which keeps the full volume and writes the
-same output on the tested crops.
+Version 0.4.1 defaults to `vq_mode="whole"`. For large scans in conditioned mode with the reference decoder, set `vq_mode="slab"` to limit memory use. The [development version](https://github.com/MedMLX/lesiondiffusion-mlx/tree/dev) adds `preset` and defaults to `vq_mode="auto"`.
 
 The [technical notes](https://github.com/MedMLX/lesiondiffusion-mlx/blob/main/docs/technical.md)
 give the precision of each network in these measurements.
@@ -93,7 +90,7 @@ downloads them ahead of time. To use your own copy, pass a folder containing
 | `preset` | `"default"` or `"fast"`; `"fast"` selects `dpmpp_2m` with 10 steps per stage, or 5 LINet steps with `lesion_mask_path`, unless given explicitly. Needs conditioned mode |
 | `sampler` | `"ddim"` (default) or `"dpmpp_2m"` in conditioned mode |
 | `decoder_mode` | `"reference"` (default) or `"scaled_fp16"` with conditioned mode and enabled NAX |
-| `vq_mode` | `"auto"` (default), `"whole"` or `"slab"`. Slab mode streams the VQ in memory and needs conditioned mode with the reference decoder. `"auto"` picks slab when whole-volume VQ would not fit, and raises `InvalidInputError` instead when the run uses source mode or `decoder_mode="scaled_fp16"` |
+| `vq_mode` | `"whole"` processes the full volume. `"slab"` processes axial slabs. `"auto"` selects slabs when the volume would exceed the Metal working set, or raises `InvalidInputError` if source mode or `decoder_mode="scaled_fp16"` prevents slab processing. |
 | `inference_mode` | `"conditioned"` (default) or `"source"`; see below |
 | `output_region` | `"full"` (default), `"box"` or `"lesion"`; see below |
 | `weights_path` | Optional folder containing `model.safetensors` and `tokenizer.json` |
