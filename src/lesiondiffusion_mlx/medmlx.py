@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Self, cast
 
 import numpy as np
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import InvalidInputError, MedmlxError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets
 from medmlx_core.outputs import artifact
@@ -199,7 +200,7 @@ _SLAB_CACHE_LIMIT_BYTES: Final = 1 << 30
 _WHOLE_VQ_ACTIVATIONS: Final = 5
 _VQ_CHANNELS: Final = 96
 
-MODEL: Final[dict[str, str | float]] = {
+MODEL: Final[ModelDeclaration] = {
     "id": MODEL_ID,
     "label": "LesionDiffusion CT lesion insertion",
     "task": "generation",
