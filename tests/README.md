@@ -14,6 +14,10 @@ mask path set via `MEDMLX_TEST_TUMOR` (and skip when unset). The test grid uses
 controlled 1 mm geometry, and the liver extent includes tumor voxels when the
 source stores those labels separately.
 
+The upstream comparisons in `test_source_model.py` import the pinned LesionDiffusion
+files listed in `reference.json` from `~/.cache/medmlx/test-data/lesiondiffusion-source`,
+or from `LESIONDIFFUSION_UPSTREAM_ROOT`, and skip when that directory is absent.
+
 Regenerate the independent box-placement references from the pinned upstream checkout:
 
 ```sh

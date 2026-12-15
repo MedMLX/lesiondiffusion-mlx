@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Final, Literal, TypedDict, cast
+from typing import Final, TypedDict, cast
 
 
 class SourceReference(TypedDict):
@@ -15,7 +15,6 @@ class SourceReference(TypedDict):
     maps source label ids (as strings) to organ names.
     """
 
-    schema_version: Literal[1]
     repository: str
     revision: str
     text_repository: str
@@ -37,13 +36,10 @@ def _load_reference() -> SourceReference:
     if not isinstance(raw, dict):
         raise ValueError("reference.json must contain an object")
     values = cast(dict[str, object], raw)
-    if values["schema_version"] != 1:
-        raise ValueError("Unsupported reference.json schema version")
     files, labels = values["files"], values["organ_labels"]
     if not isinstance(files, list) or not isinstance(labels, dict):
         raise ValueError("reference.json requires a file list and an organ label mapping")
     return SourceReference(
-        schema_version=1,
         repository=_string(values["repository"]),
         revision=_string(values["revision"]),
         text_repository=_string(values["text_repository"]),

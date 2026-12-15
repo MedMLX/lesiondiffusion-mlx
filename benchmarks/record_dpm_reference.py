@@ -177,7 +177,6 @@ def record(weights: Path, destination: Path) -> None:
     save_archive = cast(_ArchiveWriter, vars(np)["savez_compressed"])
     save_archive(destination, **recorded)
     metadata: dict[str, object] = {
-        "schema_version": 1,
         "reference": {
             "distribution": "diffusers",
             "version": version,

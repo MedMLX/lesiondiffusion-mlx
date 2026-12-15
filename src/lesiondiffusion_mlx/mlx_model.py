@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from itertools import pairwise
-from typing import TYPE_CHECKING, Final, Protocol, Self, cast
+from typing import TYPE_CHECKING, Final, Protocol, Self, TypeGuard, cast
 from weakref import proxy
 
 if TYPE_CHECKING:
@@ -328,6 +328,18 @@ class SourceLayers:
         """
         return self._upsample_conv_op(x, key, packed=self._packed_weight(key))
 
+    def _fuses_norm_conv(
+        self, packed: Array | None, x: Array, conv_key: str, *, groups: int
+    ) -> TypeGuard[Array]:
+        """Whether ``_norm_silu_conv_op`` runs as one NAX GroupNorm-convolution kernel."""
+        return (
+            packed is not None
+            and packed.ndim == 2
+            and x.dtype == self.weights[conv_key + ".weight"].dtype
+            and self.native_kernels
+            and native_group_norm_eligible(x, groups)
+        )
+
     def _norm_silu_conv_op(
         self,
         x: Array,
@@ -342,13 +354,7 @@ class SourceLayers:
     ) -> Array:
         """Graph-pure ``residual + (conv(norm_silu(x)) + shift)`` without eager eval."""
         mx = self.mx
-        if (
-            packed is None
-            or packed.ndim != 2
-            or x.dtype != self.weights[conv_key + ".weight"].dtype
-            or not self.native_kernels
-            or not native_group_norm_eligible(x, groups)
-        ):
+        if not self._fuses_norm_conv(packed, x, conv_key, groups=groups):
             y = self._conv_op(
                 self._norm_silu_op(x, norm_key, groups=groups, eps=eps), conv_key, packed=packed
             )
@@ -772,9 +778,10 @@ class VqAutoencoder(SourceLayers):
     half the spatial size (rounded down); ``decode`` snaps latent vectors to their
     nearest codebook entry and returns twice the latent's spatial size.
 
-    Each block's output is evaluated before the next so full-resolution 96-channel
-    activations stay bounded in memory, while inner conv/norm/SiLU/residual blocks
-    are compiled via ``mx.compile`` after eager weight packing.
+    Each layer's output is evaluated before the next so full-resolution 96-channel
+    activations stay bounded in memory; fused NAX blocks are compiled via
+    ``mx.compile`` after eager weight packing. Where GroupNorm cannot fuse into the
+    convolution, normalization and convolution are evaluated separately.
     """
 
     _codebook_norm_cache: tuple[Array, Array] | None = None
@@ -893,6 +900,15 @@ class VqAutoencoder(SourceLayers):
     ) -> Array:
         """Apply compiled ``SourceLayers._norm_silu_conv_op`` and evaluate once."""
         packed = self._packed_weight(conv_key)
+        if not self._fuses_norm_conv(packed, x, conv_key, groups=groups):
+            # Off the fused kernel, evaluate the normalization and the convolution
+            # separately. As one graph, the normalized activation stays allocated
+            # alongside the convolution output and the residual sum: one more
+            # full-resolution activation at the decoder's peak.
+            y = self.conv(self.norm_silu(x, norm_key, groups=groups, eps=eps), conv_key)
+            if shift is not None:
+                y = y + shift[:, :, None, None, None]
+            return self._evaluated(y if residual is None else residual + y)
         layers = proxy(self)
 
         def step(
@@ -919,7 +935,6 @@ class VqAutoencoder(SourceLayers):
                 groups,
                 eps,
                 x.dtype,
-                packed is not None,
                 shift is not None,
                 residual is not None,
             ),
@@ -937,8 +952,12 @@ class VqAutoencoder(SourceLayers):
         h = self.norm_silu_conv(x, key + ".norm1", key + ".conv1", groups=16, eps=1e-6)
         shortcut_key = key + ".nin_shortcut"
         has_shortcut = shortcut_key + ".weight" in self.weights
-        if has_shortcut and type(self).norm_silu_conv is VqAutoencoder.norm_silu_conv:
-            packed = self._packed_weight(key + ".conv2")
+        packed = self._packed_weight(key + ".conv2")
+        if (
+            has_shortcut
+            and type(self).norm_silu_conv is VqAutoencoder.norm_silu_conv
+            and self._fuses_norm_conv(packed, h, key + ".conv2", groups=16)
+        ):
             shortcut_packed = self._packed_weight(shortcut_key)
 
             layers = proxy(self)
@@ -964,7 +983,6 @@ class VqAutoencoder(SourceLayers):
                     key,
                     x.dtype,
                     h.dtype,
-                    packed is not None,
                     shortcut_packed is not None,
                 ),
                 tail,

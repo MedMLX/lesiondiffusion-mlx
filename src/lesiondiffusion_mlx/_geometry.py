@@ -44,17 +44,12 @@ _LABEL_RANGE_ERRORS: Final = {
 
 @dataclass(frozen=True, eq=False)
 class StandardizedVolume(Volume[StoredScalar]):
-    """``medmlx_core.volumes.Volume`` exposing ``shape`` and ``dataobj`` compatibility."""
+    """``medmlx_core.volumes.Volume`` exposing its voxel array ``shape``."""
 
     @property
     def shape(self) -> tuple[int, ...]:
         """Return voxel array shape."""
         return self.data.shape
-
-    @property
-    def dataobj(self) -> HostArray:
-        """Return the underlying voxel array."""
-        return self.data
 
     @classmethod
     def from_volume(cls, volume: Volume[StoredScalar], data: NumericArray) -> StandardizedVolume:
@@ -92,29 +87,21 @@ class Geometry:
 def linet_latent_window(
     lesion: BoolArray, *, linet_crop: tuple[int, int, int] = LINET_CROP
 ) -> tuple[slice, slice, slice]:
-    """Return LINet's sampling window on the latent grid for a source-order lesion."""
+    """Return LINet's sampling window on the latent grid for a source-order lesion.
+
+    The image crop is ``linet_crop`` centered on the lesion's bounding box. The latent
+    has half the image resolution, so both crop bounds are halved, rounding down, as
+    upstream ``InpaintingDiffusion_v2.get_input`` does (pipeline/ldm/models/diffusion/
+    ddpm.py, ``'w1': w1 // 2``). For an odd crop start the window covers the image
+    planes from ``start - 1`` and misses the crop's last plane;
+    ``require_linet_coverage`` refuses a lesion that reaches it.
+    """
     crop = source_crop(lesion, linet_crop)
-    latent_box = foreground_box(lesion[::2, ::2, ::2])
-    slices: list[slice] = []
-    for axis, (part, requested) in enumerate(zip(crop, linet_crop, strict=True)):
-        start = int(part.start)
-        if start % 2 != 0:
-            max_start = int(lesion.shape[axis]) - requested
-            candidates = [s for s in (start - 1, start + 1) if 0 <= s <= max_start]
-            if latent_box is not None:
-                lbox = latent_box[axis]
-                fitting = [
-                    s
-                    for s in candidates
-                    if s // 2 <= lbox.start and lbox.stop <= (s + requested) // 2
-                ]
-                if fitting:
-                    candidates = fitting
-            if candidates:
-                start = candidates[0]
-        stop = start + requested
-        slices.append(slice(start // 2, stop // 2))
-    return slices[0], slices[1], slices[2]
+    return (
+        slice(int(crop[0].start) // 2, int(crop[0].stop) // 2),
+        slice(int(crop[1].start) // 2, int(crop[1].stop) // 2),
+        slice(int(crop[2].start) // 2, int(crop[2].stop) // 2),
+    )
 
 
 def require_linet_coverage(

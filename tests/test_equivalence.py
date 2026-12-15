@@ -39,7 +39,6 @@ FIXTURES = Path(__file__).parent / "fixtures/darwin-arm64"
 def reference(name: str) -> dict[str, HostArray]:
     """Load a recorded Torch CPU fixture after checking it matches the pinned upstream revisions."""
     with np.load(FIXTURES / (name + ".npz"), allow_pickle=False) as fixture:
-        assert fixture["schema_version"].item() == 1
         assert fixture["upstream_revision"].item() == REFERENCE["revision"]
         assert fixture["text_revision"].item() == REFERENCE["text_revision"]
         assert fixture["backend"].item() == "torch-cpu"
@@ -70,7 +69,6 @@ def assert_numerical(actual: Array | HostArray, expected: HostArray) -> None:
     assert actual.dtype == expected.dtype
     # fp32: reduction order and fused multiply-add vary between Torch CPU and MLX.
     # fp16: each learned layer rounds to half; allow two output ulps at unit scale.
-    # These cross-framework bounds are provisional (see docs/development.md).
     atol, rtol = (2e-3, 2e-3) if expected.dtype == np.float16 else (2e-6, 2e-5)
     assert np.issubdtype(expected.dtype, np.number)
     np.testing.assert_allclose(

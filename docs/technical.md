@@ -410,22 +410,21 @@ output remained finite and retained distant anatomy exactly.
 
 ## Default-path parity with the previous release
 
-On a 184×184×52-voxel contrast abdominal CT crop (CT, liver and tumor annotation; 0.86×0.86×2.5 mm,
-resampled to RAS 1 mm) with the released weights, the default call (DDIM, 200 steps, seed 23,
-`output_region="lesion"`, a 30×30×20 mm box inside the liver) wrote bit-identical `image`,
-`raw_image`, `mask` and `organ_mask` arrays on this version and on the preceding release. The
-DPM++ call (`sampler="dpmpp_2m"`, 10 steps) on the same input produced finite HU in [-1020, 853],
-a 5,849-voxel lesion (6,249 with DDIM) and a lesion mean of 57.7 HU (56.6 HU with DDIM); the
-masks overlap with Dice 0.65, as expected for a different sampling trajectory.
+On the AMOS 0008 160×160×128 crop, the default call (DDIM, 200 steps, seed 23, a
+30×30×20 mm liver tumor box at (80, 80, 64)) writes the same synthetic CT, lesion mask
+and organ mask as 0.4.1 on an M5 Max. On a 184×184×52 contrast abdominal CT crop
+resampled to RAS 1 mm, with `output_region="lesion"`, the masks are identical and the
+synthetic CT differs from 0.4.1 by at most 4.3 HU in 32 voxels.
 
 ## Peak memory
 
 Peak MLX memory is the maximum active allocation reported by `mx.get_peak_memory()`
 in decimal GB. It excludes the allocator's free-buffer cache, host preprocessing and
-other applications. The earlier 5.19 GB conditioned and 3.46 GB source measurements
-used the AMOS 0008 RAS 160×160×128 crop and 200 diffusion steps on an M5 Max; the
-same conditioned run on the M1 Max reached 7.58 GB (see below). On the full
-440×440×248 full abdominal CT grid, the whole-volume conditioned run (DDIM20) peaked at
+other applications. On the AMOS 0008 RAS 160×160×128 crop with 200 diffusion steps,
+conditioned inference peaks at 5.36 GB and source inference at 3.09 GB on an M5 Max.
+Without NAX convolutions the conditioned run peaks at 7.58 GB, on the M1 Max (see
+below) and on the M5 Max with `LESIONDIFFUSION_NAX_CONV=0`. On the full
+440×440×248 abdominal CT grid, the whole-volume conditioned run (DDIM20) peaked at
 93.3 GB on an M5 Max with MLX 0.32.5 at `caec674`, in two runs.
 
 ### Upstream inference
@@ -540,9 +539,3 @@ Where a latent lies near two codebook entries, that rounding selects a different
 entry: the written CT differed by more than 10 HU in 13,756 of 48.0 million voxels
 outside the lesion (maximum 188 HU, mean 0.08 HU). Inside the 7,614-voxel lesion
 the maximum difference was 5.6 HU, and the lesion and organ masks were identical.
-
-### Default-path parity
-
-On the M1 Max, the default DDIM200 run and `10bac01` on the AMOS 0008
-160×160×128 crop wrote bit-identical synthetic CT, lesion mask, organ mask and
-affines. Both runs reached 7.58 GB of peak MLX allocation.

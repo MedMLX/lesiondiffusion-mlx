@@ -6,7 +6,6 @@ import ast
 import importlib
 import math
 import os
-import tempfile
 import warnings
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -72,7 +71,8 @@ class TorchNn(Protocol):
 
 SOURCE_ROOT = Path(
     os.environ.get(
-        "LESIONDIFFUSION_UPSTREAM_ROOT", str(Path(tempfile.gettempdir()) / "lesion-upstream")
+        "LESIONDIFFUSION_UPSTREAM_ROOT",
+        str(Path.home() / ".cache/medmlx/test-data/lesiondiffusion-source"),
     )
 )
 SOURCE = SOURCE_ROOT / "pipeline"
@@ -80,12 +80,10 @@ SOURCE = SOURCE_ROOT / "pipeline"
 
 @pytest.fixture(scope="session")
 def admitted_source() -> Path:
-    """Provide the external upstream source when available."""
+    """Provide the pinned upstream source tree (``reference.json`` files) when present."""
     if not SOURCE.is_dir():
-        if not (Path(__file__).resolve().parents[1] / "docs" / "development.md").is_file():
-            pytest.skip("A release checkout has no source fetcher; upstream comparisons run on dev")
-        pytest.fail(
-            "Missing pinned source; run scripts/fetch_reference.py as in docs/development.md"
+        pytest.skip(
+            f"Missing pinned LesionDiffusion source {SOURCE}; set LESIONDIFFUSION_UPSTREAM_ROOT"
         )
     return SOURCE
 

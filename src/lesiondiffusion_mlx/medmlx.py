@@ -76,7 +76,6 @@ from lesiondiffusion_mlx._options import (
     DEFAULT_SEED as DEFAULT_SEED,
 )
 from lesiondiffusion_mlx._options import (
-    HOLLOW_ORGANS,
     LESION_MASK,
     ORGAN_MASK,
     RAW_SYNTHETIC_CT,
@@ -215,8 +214,8 @@ MODEL: Final[ModelDeclaration] = {
         "mask, or inpaint a supplied binary lesion mask. Outputs use a RAS 1 mm grid."
     ),
     # README: conditioned mode (the larger of the two modes, with its FP32 VQ decoder),
-    # 200 steps, 160x160x128 RAS 1 mm AMOS case 0008 crop.
-    "peak_memory_gb": 5.19,
+    # 200 steps, 160x160x128 RAS 1 mm AMOS case 0008 crop, M5 Max.
+    "peak_memory_gb": 5.36,
     "example_arguments": {
         "image_path": "ct_1mm_ras.nii.gz",
         "organ_mask_path": "liver_mask.nii.gz",
@@ -555,30 +554,19 @@ def draw_lesion_masks(
     sampler: str | None = None,
     preset: Literal["default", "fast"] = "default",
     inference_mode: str = DEFAULT_INFERENCE_MODE,
-    placement: str | None = None,
 ) -> list[BoolArray]:
     """Draw LMNet lesion masks for several seeds in one box, without inpainting."""
     if cast(object, bbox_center_voxel) is None:
         raise InvalidInputError("LesionDiffusion mask draws need bbox_center_voxel")
     if isinstance(seeds, str | bytes) or not isinstance(cast(object, seeds), Sequence) or not seeds:
         raise InvalidInputError("LesionDiffusion seeds must be a nonempty sequence")
-    resolved_placement = (
-        placement
-        if placement is not None
-        else (
-            "within_lumen"
-            if organ in HOLLOW_ORGANS and "stone" in lesion_type.casefold()
-            else "wall_thickening"
-            if organ in HOLLOW_ORGANS
-            else "inside_parenchyma"
-        )
-    )
+    # Density and placement validate here but do not reach LMNet (see ``lmnet_attributes``).
     draws = [
         parse_options(
             organ=organ,
             lesion_type=lesion_type,
             bbox_size_mm=bbox_size_mm,
-            placement=resolved_placement,
+            placement="inside_parenchyma",
             shape=shape,
             density="hypodense lesion",
             density_variation="heterogeneous",
@@ -778,8 +766,9 @@ def select_vq_mode(
 
     Whole-volume VQ runs when its estimated peak fits Metal's recommended working
     set. Otherwise conditioned inference with the reference decoder streams the VQ
-    in slabs, which writes the same arrays; other modes raise rather than start a
-    run that would page to swap.
+    in slabs, which matches whole-volume VQ up to GroupNorm rounding on grids where
+    whole-volume VQ cannot use the native kernel; other modes raise rather than
+    start a run that would page to swap.
     """
     if options.vq_mode != "auto":
         return options, None
@@ -874,7 +863,6 @@ def _execute_run(
         input_reconstruction=reconstruction,
     )
     spec: GenerationSpec = {
-        "schema_version": "medmlx.lesiondiffusion.generation.v1",
         "source_ref": SOURCE_REF,
         "bbox_center_voxel": list(geometry.center),
         "bbox_size_voxel": list(geometry.bbox_size_voxel),

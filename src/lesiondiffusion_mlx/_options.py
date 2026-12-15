@@ -51,7 +51,10 @@ SOURCE_ORGAN_LABELS: Final[dict[str, tuple[int, str]]] = {
     name.lower().replace(" ", "_"): (int(label), name)
     for label, name in _REFERENCE["organ_labels"].items()
 }
-HOLLOW_ORGANS = frozenset({"colon", "stomach", "esophagus", "urinary_bladder", "gallbladder"})
+# Hollow organs for box placement, as in upstream preprocess.py. LMNet's cavity phrase
+# follows the upstream inference code instead, whose hollow set also has gallbladder.
+HOLLOW_ORGANS = frozenset({"colon", "stomach", "esophagus", "urinary_bladder"})
+_LMNET_HOLLOW_ORGANS = frozenset({*HOLLOW_ORGANS, "gallbladder"})
 _CAVITY_TEXT = {
     "inside_parenchyma": "within the parenchymal organ",
     "protruding_from_parenchyma": "protruding from the parenchymal organ",
@@ -92,7 +95,6 @@ class NativeRuntime(TypedDict):
 class OutputValidation(TypedDict):
     """Checks applied to the written outputs; ``lesion_voxel_count`` is on the output grid."""
 
-    schema_version: int
     lesion_voxel_count: int
     finite: bool
     method: str
@@ -101,7 +103,6 @@ class OutputValidation(TypedDict):
 class GenerationSpec(TypedDict):
     """Provenance of one lesion: box, placement, runtime facts, and output checks."""
 
-    schema_version: str
     source_ref: str
     bbox_center_voxel: list[int]
     bbox_size_voxel: list[int]
@@ -562,17 +563,15 @@ def lmnet_attributes(
         lm_attributes.pop(key, None)
     if not lm_attributes.get("specific features"):
         lm_attributes.pop("specific features", None)
-    if options.organ in HOLLOW_ORGANS:
-        if options.placement in {"within_lumen", "wall_thickening"}:
-            lm_attributes["cavity"] = with_comma(_CAVITY_TEXT[options.placement])
-        elif "stone" in options.lesion_type.casefold():
-            lm_attributes["cavity"] = with_comma(_CAVITY_TEXT["within_lumen"])
-        else:
-            lm_attributes["cavity"] = with_comma(_CAVITY_TEXT["wall_thickening"])
-    elif options.placement in {"inside_parenchyma", "protruding_from_parenchyma"}:
-        lm_attributes["cavity"] = with_comma(_CAVITY_TEXT[options.placement])
+    # The pinned inference path (pipeline/inference/models.py, InferMaskDiffusion) picks
+    # the parenchymal phrase from coarseg minus target, and its maskdiffusion_test.yaml
+    # supplies the same file for both, so solid organs always receive the protruding
+    # phrase. ``placement`` does not enter here; it shapes box placement and LINet's text.
+    if options.organ in _LMNET_HOLLOW_ORGANS:
+        cavity = "within_lumen" if "stone" in options.lesion_type else "wall_thickening"
     else:
-        lm_attributes["cavity"] = with_comma(_CAVITY_TEXT["inside_parenchyma"])
+        cavity = "protruding_from_parenchyma"
+    lm_attributes["cavity"] = with_comma(_CAVITY_TEXT[cavity])
     return lm_attributes
 
 

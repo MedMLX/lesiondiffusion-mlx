@@ -288,7 +288,6 @@ def materialize_arrays(
         }
     )
     validation: OutputValidation = {
-        "schema_version": 1,
         "lesion_voxel_count": int(lesion.sum()),
         "finite": True,
         "method": "input_grid_shape_and_finite_voxels",

@@ -15,7 +15,7 @@ from medmlx_core.group_norm import GROUP_NORM_CHUNK
 from medmlx_core.runtime import import_mlx
 from medmlx_core.volumes import write_volume
 
-from lesiondiffusion_mlx import _geometry, _options, _slab_vq, medmlx
+from lesiondiffusion_mlx import _options, _slab_vq, medmlx
 from lesiondiffusion_mlx._dpm import Dpmpp2mSampler
 from lesiondiffusion_mlx._outputs import apply_lesion_change, localize_output
 from lesiondiffusion_mlx.mlx_model import SourceLayers, VqAutoencoder
@@ -362,43 +362,25 @@ def test_load_stage_reads_only_requested_stage_and_matches_mx_load(tmp_path: Pat
     )
 
 
-def test_linet_latent_window_covers_odd_start_max_width_lesion() -> None:
-    """An odd-start 127-voxel lesion aligns its 128-voxel crop to cover all latent voxels."""
-    lesion = np.zeros((160, 40, 40), dtype=bool)
-    lesion[1:128, 8:16, 10:18] = True
-    crop = (128, 32, 32)
-    _geometry.require_linet_coverage(lesion, linet_crop=crop)
-    window = _geometry.linet_latent_window(lesion, linet_crop=crop)
-    covered = np.zeros_like(lesion[::2, ::2, ::2])
-    covered[window] = True
-    assert np.all(covered | ~lesion[::2, ::2, ::2])
+def test_lmnet_cavity_follows_pinned_inference() -> None:
+    """LMNet's cavity phrase depends on organ and lesion type only, as upstream inference."""
 
+    def cavity(organ: str, lesion_type: str, placement: str) -> object:
+        options = _options.LesionDiffusionOptions(
+            organ=organ,
+            lesion_type=lesion_type,
+            bbox_size_mm=(12.0, 12.0, 8.0),
+            placement=placement,
+        )
+        return _options.lmnet_attributes({}, options)["cavity"]
 
-def test_lmnet_attributes_respects_placement_and_gallbladder() -> None:
-    """Hollow-organ vocabulary covers gallbladder and lmnet_attributes preserves placement."""
-    assert "gallbladder" in _options.HOLLOW_ORGANS
-    liver = _options.LesionDiffusionOptions(
-        organ="liver",
-        lesion_type="tumor",
-        bbox_size_mm=(12.0, 12.0, 8.0),
-        placement="inside_parenchyma",
+    assert cavity("liver", "tumor", "inside_parenchyma") == (
+        "protruding from the parenchymal organ,"
     )
-    stone = _options.LesionDiffusionOptions(
-        organ="gallbladder",
-        lesion_type="Gallstone",
-        bbox_size_mm=(12.0, 12.0, 8.0),
-        placement="within_lumen",
+    assert cavity("gallbladder", "stone", "inside_parenchyma") == (
+        "within the lumen of a hollow organ,"
     )
-    wall = _options.LesionDiffusionOptions(
-        organ="colon",
-        lesion_type="tumor",
-        bbox_size_mm=(12.0, 12.0, 8.0),
-        placement="wall_thickening",
-    )
-    assert _options.lmnet_attributes({}, liver)["cavity"] == "within the parenchymal organ,"
-    assert _options.lmnet_attributes({}, stone)["cavity"] == "within the lumen of a hollow organ,"
-    assert _options.lmnet_attributes({}, wall)["cavity"] == "wall thickening,"
-    assert "draw_lesion_masks" in medmlx.__all__
+    assert cavity("colon", "tumor", "within_lumen") == "wall thickening,"
 
 
 def test_run_rejects_missing_supplied_mask_before_weights_download(

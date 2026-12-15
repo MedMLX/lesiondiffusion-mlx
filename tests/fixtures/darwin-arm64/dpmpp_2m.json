@@ -1,5 +1,4 @@
 {
-  "schema_version": 1,
   "reference": {
     "distribution": "diffusers",
     "version": "0.42.1",

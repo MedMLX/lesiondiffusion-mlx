@@ -26,13 +26,13 @@ Add synthetic lesions to CT scans and control their location, size and appearanc
 
 | Model | Weights download | Peak MLX memory | Measured on |
 | :--- | ---: | ---: | :--- |
-| `lesiondiffusion`, conditioned mode (default) | 1.7 GB | 5.19 GB | M5 Max, 160×160×128, 1 mm RAS crop, 200 diffusion steps |
+| `lesiondiffusion`, conditioned mode (default) | 1.7 GB | 5.36 GB | M5 Max, 160×160×128, 1 mm RAS crop, 200 diffusion steps |
 | `lesiondiffusion`, conditioned mode (default) | 1.7 GB | 7.58 GB | M1 Max (64 GB), 160×160×128, 1 mm RAS crop, 200 diffusion steps |
-| `lesiondiffusion`, source mode | 1.7 GB | 3.46 GB | M5 Max, 160×160×128, 1 mm RAS crop, 200 diffusion steps |
+| `lesiondiffusion`, source mode | 1.7 GB | 3.09 GB | M5 Max, 160×160×128, 1 mm RAS crop, 200 diffusion steps |
 | `lesiondiffusion`, conditioned with `vq_mode="whole"` | 1.7 GB | 93.3 GB | M5 Max, 440×440×248, 1 mm RAS from a 512×512×99 abdominal CT, 20 diffusion steps |
 | `lesiondiffusion`, conditioned with `vq_mode="slab"` | 1.7 GB | 8.16 GB | M5 Max, 440×440×248, 1 mm RAS from a 512×512×99 abdominal CT, 20 diffusion steps |
 
-Version 0.4.1 defaults to `vq_mode="whole"`. For large scans in conditioned mode with the reference decoder, set `vq_mode="slab"` to limit memory use. The [development version](https://github.com/MedMLX/lesiondiffusion-mlx/tree/dev) adds `preset` and defaults to `vq_mode="auto"`.
+The default `vq_mode="auto"` processes the whole volume when it fits the Mac's Metal working set and streams it in axial slabs otherwise, as in the 440×440×248 `"slab"` row.
 
 The [technical notes](https://github.com/MedMLX/lesiondiffusion-mlx/blob/main/docs/technical.md)
 give the precision of each network in these measurements.
