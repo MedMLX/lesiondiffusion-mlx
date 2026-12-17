@@ -209,6 +209,7 @@ MODEL: Final[ModelDeclaration] = {
     "label": "LesionDiffusion CT lesion insertion",
     "task": "generation",
     "run": "lesiondiffusion_mlx.medmlx:run",
+    "cohort": "lesiondiffusion_mlx.medmlx:load_model",
     "summary": (
         "Insert one phenotype-controlled synthetic lesion into a CT, given a binary organ "
         "mask, or inpaint a supplied binary lesion mask. Outputs use a RAS 1 mm grid."
