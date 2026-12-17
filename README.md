@@ -199,7 +199,7 @@ MLX and Torch random streams differ, so a seed repeats results only within MLX.
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `lesiondiffusion` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[generate,mcp]"
+uv tool install --python 3.13 "medmlx[all,mcp]"
 medmlx describe lesiondiffusion
 ```
 
