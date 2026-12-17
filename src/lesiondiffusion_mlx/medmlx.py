@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Self, cast
 
 import numpy as np
-from medmlx_core.declarations import ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration
 from medmlx_core.errors import InvalidInputError, MedmlxError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets
 from medmlx_core.outputs import artifact
@@ -203,12 +203,19 @@ _SLAB_CACHE_LIMIT_BYTES: Final = 1 << 30
 _WHOLE_VQ_ACTIVATIONS_NAX: Final = 5
 _WHOLE_VQ_ACTIVATIONS: Final = 6
 _VQ_CHANNELS: Final = 96
+# Measured peak_memory_gb covers a 160x160x128 1 mm RAS crop (AMOS case 0008).
+_REFERENCE_VOXELS: Final = 160 * 160 * 128
+# Slab VQ avoids whole-volume 96-channel activations, but _decode_ct still holds
+# the decoded CT and its piecewise_ct remapping in float32 simultaneously.
+_SLAB_FLOAT32_BUFFERS: Final = 2
 
 MODEL: Final[ModelDeclaration] = {
     "id": MODEL_ID,
     "label": "LesionDiffusion CT lesion insertion",
     "task": "generation",
     "run": "lesiondiffusion_mlx.medmlx:run",
+    "validate_arguments": "lesiondiffusion_mlx.medmlx:validate_arguments",
+    "estimate_peak_bytes": "lesiondiffusion_mlx.medmlx:estimate_peak_bytes",
     "cohort": "lesiondiffusion_mlx.medmlx:load_model",
     "summary": (
         "Insert one phenotype-controlled synthetic lesion into a CT, given a binary organ "
@@ -314,6 +321,131 @@ class _Preparation:
                 "load a new model for another CT, lesion mask or mode"
             )
         self._identity = identity
+
+
+def estimate_peak_bytes(
+    *,
+    arguments: Mapping[str, object],
+    images: Sequence[EstimateImage],
+    device: Mapping[str, object],
+    reference_peak_bytes: int | None = None,
+) -> int | None:
+    """Project LesionDiffusion MLX peak bytes on the standardized 1 mm RAS grid."""
+    if (
+        reference_peak_bytes is None
+        or type(reference_peak_bytes) is not int
+        or reference_peak_bytes <= 0
+        or arguments.get("weights_path") is not None
+    ):
+        return None
+    image = next((item for item in images if item["parameter"] == "image_path"), None)
+    if image is None:
+        return None
+    shape, spacing = image["shape"], image["spacing_mm"]
+    if len(shape) != 3 or not spacing or len(spacing) != 3:
+        return None
+    if any(type(dim) is not int or dim <= 0 for dim in shape):
+        return None
+    if any(
+        isinstance(cast(object, mm), bool)
+        or not isinstance(cast(object, mm), int | float)
+        or not math.isfinite(mm)
+        or mm <= 0.0
+        for mm in spacing
+    ):
+        return None
+    extent = [dim * mm for dim, mm in zip(shape, spacing, strict=True)]
+    if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+        return None
+    inference_mode = arguments.get("inference_mode", DEFAULT_INFERENCE_MODE)
+    decoder_mode = arguments.get("decoder_mode", "reference")
+    vq_mode = arguments.get("vq_mode", "auto")
+    if inference_mode not in {"conditioned", "source"}:
+        return None
+    if decoder_mode not in {"reference", "scaled_fp16"}:
+        return None
+    if vq_mode not in {"auto", "whole", "slab"}:
+        return None
+    if decoder_mode == "scaled_fp16" and inference_mode != "conditioned":
+        return None
+    if vq_mode == "slab" and (inference_mode != "conditioned" or decoder_mode != "reference"):
+        return None
+    # Standardization rounds to the nearest 1 mm grid, then pads odd axes to even.
+    grid = (max(1, round(x)) for x in extent)
+    voxels = math.prod(n + n % 2 for n in grid)
+    extra = max(0, voxels - _REFERENCE_VOXELS)
+    half = inference_mode == "source" or decoder_mode == "scaled_fp16"
+    element_bytes = 2 if half else 4
+    use_slab = vq_mode == "slab"
+    if vq_mode == "auto" and inference_mode == "conditioned" and decoder_mode == "reference":
+        working_set = device.get("max_recommended_working_set_size")
+        min_whole_vq = _WHOLE_VQ_ACTIVATIONS_NAX * voxels * _VQ_CHANNELS * element_bytes
+        if type(working_set) is int and working_set > 0 and min_whole_vq > working_set:
+            use_slab = True
+    if use_slab:
+        return reference_peak_bytes + 4 * _SLAB_FLOAT32_BUFFERS * extra
+    return reference_peak_bytes + _WHOLE_VQ_ACTIVATIONS * _VQ_CHANNELS * element_bytes * extra
+
+
+def validate_arguments(
+    *,
+    anatomy_mask_path: PathArg | None = None,
+    lesion_mask_path: PathArg | None = None,
+    organ: str,
+    lesion_type: str,
+    bbox_size_mm: Sequence[float] | None = None,
+    placement: str,
+    shape: str = "irregular",
+    density: str = "hypodense lesion",
+    density_variation: str = "heterogeneous",
+    enhancement: str = "non-contrast CT",
+    surface: str = "ill-defined margin",
+    adjacent_relationship: str = "no close relationship with surrounding organs",
+    specific_features: str = "",
+    bbox_center_voxel: Sequence[int] | None = None,
+    diffusion_steps: int | None = None,
+    lmnet_diffusion_steps: int | None = None,
+    linet_diffusion_steps: int | None = None,
+    sampler: str | None = None,
+    decoder_mode: str = "reference",
+    vq_mode: str = "auto",
+    preset: Literal["default", "fast"] = "default",
+    seed: int = DEFAULT_SEED,
+    inference_mode: str = DEFAULT_INFERENCE_MODE,
+    output_region: str = DEFAULT_OUTPUT_REGION,
+    **_: object,
+) -> None:
+    """Validate bound LesionDiffusion arguments without touching files, weights, or MLX."""
+    if anatomy_mask_path is not None and lesion_mask_path is not None:
+        raise InvalidInputError(
+            "LesionDiffusion anatomy_mask_path conditions only LMNet, which "
+            "lesion_mask_path skips; omit anatomy_mask_path"
+        )
+    parse_options(
+        organ=organ,
+        lesion_type=lesion_type,
+        bbox_size_mm=bbox_size_mm,
+        placement=placement,
+        shape=shape,
+        density=density,
+        density_variation=density_variation,
+        enhancement=enhancement,
+        surface=surface,
+        adjacent_relationship=adjacent_relationship,
+        specific_features=specific_features,
+        bbox_center_voxel=bbox_center_voxel,
+        diffusion_steps=diffusion_steps,
+        lmnet_diffusion_steps=lmnet_diffusion_steps,
+        linet_diffusion_steps=linet_diffusion_steps,
+        sampler=sampler,
+        decoder_mode=decoder_mode,
+        vq_mode=vq_mode,
+        preset=preset,
+        seed=seed,
+        inference_mode=inference_mode,
+        output_region=output_region,
+        lesion_mask_supplied=lesion_mask_path is not None,
+    )
 
 
 def run(
