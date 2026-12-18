@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Self, cast
 
 import numpy as np
-from medmlx_core.declarations import EstimateImage, ModelDeclaration
+from medmlx_core.declarations import EstimateImage, ModelDeclaration, physical_extent_mm
 from medmlx_core.errors import InvalidInputError, MedmlxError, ModelExecutionError
 from medmlx_core.files import input_file, output_targets
 from medmlx_core.outputs import artifact
@@ -342,20 +342,16 @@ def estimate_peak_bytes(
     if image is None:
         return None
     shape, spacing = image["shape"], image["spacing_mm"]
-    if len(shape) != 3 or not spacing or len(spacing) != 3:
-        return None
-    if any(type(dim) is not int or dim <= 0 for dim in shape):
+    if spacing is None or any(type(dim) is not int for dim in shape):
         return None
     if any(
         isinstance(cast(object, mm), bool)
         or not isinstance(cast(object, mm), int | float)
-        or not math.isfinite(mm)
-        or mm <= 0.0
         for mm in spacing
     ):
         return None
-    extent = [dim * mm for dim, mm in zip(shape, spacing, strict=True)]
-    if not all(math.isfinite(x) and 0 < x < 2**31 for x in extent):
+    extent = physical_extent_mm(image)
+    if extent is None:
         return None
     inference_mode = arguments.get("inference_mode", DEFAULT_INFERENCE_MODE)
     decoder_mode = arguments.get("decoder_mode", "reference")

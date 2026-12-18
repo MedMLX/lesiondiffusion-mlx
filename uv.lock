@@ -241,7 +241,7 @@ requires-dist = [
     { name = "einops", marker = "extra == 'dev'", specifier = ">=0.8.1,<0.9" },
     { name = "einops", marker = "extra == 'reference'", specifier = "==0.8.2" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.100,<7" },
-    { name = "medmlx-core", extras = ["nifti"], specifier = ">=0.3.8,<0.4" },
+    { name = "medmlx-core", extras = ["nifti"], specifier = ">=0.3.9,<0.4" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32.5,<0.33" },
     { name = "nibabel", specifier = ">=5.3,<6" },
     { name = "numpy", specifier = ">=2.2,<3" },
@@ -297,7 +297,7 @@ wheels = [
 
 [[package]]
 name = "medmlx-core"
-version = "0.3.8"
+version = "0.3.9"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
@@ -306,9 +306,9 @@ dependencies = [
     { name = "numpy" },
     { name = "packaging" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/11/bc/26a6cc863b22ca8b0688e9b2c2a36856866d5b8a2b2f5b22ecb669cb4748/medmlx_core-0.3.8.tar.gz", hash = "sha256:af9d97783ffee8c24b550433a0a1f450d830dbc457d5caedd40100f62cb0175e", size = 179635, upload-time = "2026-12-15T17:03:50.305Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/bf/5c79385dc1b6a41aa3f3430c0770889104cea0c6b34fe568bf2dc4308d6c/medmlx_core-0.3.9.tar.gz", hash = "sha256:06d916e906fbe9e0b10bbf425072d0b16c8a824f9188220dbbcf08129128da7a", size = 183911, upload-time = "2026-12-17T23:25:44.173Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/89/77/eb2057ad451de3b97a9181d8c98431d98f68d3c9d69a40d5828b083c86b3/medmlx_core-0.3.8-py3-none-any.whl", hash = "sha256:ee65ea1d610f09ce742d24eb95972b3fc490b384bbb99df4c7de2e1cab42d3d2", size = 203866, upload-time = "2026-12-15T17:03:49.27Z" },
+    { url = "https://files.pythonhosted.org/packages/3e/70/1efec080de21d2eb3a12305e0890737153ab8492f54912a8455220ffb64d/medmlx_core-0.3.9-py3-none-any.whl", hash = "sha256:836093c99bcf98e06c2e246de715db37c95299b03170326bdaf80e51843e26ed", size = 208305, upload-time = "2026-12-17T23:25:43.173Z" },
 ]
 
 [package.optional-dependencies]
