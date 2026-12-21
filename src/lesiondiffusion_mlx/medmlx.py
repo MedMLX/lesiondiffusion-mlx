@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gc
 import math
+import os
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -27,7 +28,7 @@ from medmlx_core.errors import InvalidInputError, MedmlxError, ModelExecutionErr
 from medmlx_core.files import input_file, output_targets
 from medmlx_core.outputs import artifact
 from medmlx_core.postprocess import keep_largest_component
-from medmlx_core.runtime import import_mlx
+from medmlx_core.runtime import CACHE_LIMIT_VARIABLE, import_mlx
 from medmlx_core.weights import weights_dir, weights_revision
 
 from lesiondiffusion_mlx._arrays import BoolArray, FloatArray, HostArray, NumericArray
@@ -194,6 +195,11 @@ from lesiondiffusion_mlx.mlx_sampling import (
     Dpmpp2mSampler,
 )
 
+# Measured defaults. Scaled decoder: a 4 GiB cap was swept against the native default
+# and 2, 1 and 0 GiB (docs/technical.md); it cut process footprint 11.124 to 6.907 GB
+# with no established latency cost. Slab VQ: the stage profiles and slab measurements
+# in docs/technical.md were taken with a 1 GiB cap (no sweep of other values).
+# MEDMLX_MLX_CACHE_LIMIT_MB replaces either default.
 _SCALED_CACHE_LIMIT_BYTES: Final = 4 << 30
 _SLAB_CACHE_LIMIT_BYTES: Final = 1 << 30
 # The whole-volume VQ peaks at about this many full-resolution 96-channel FP32
@@ -924,11 +930,31 @@ def select_vq_mode(
     )
 
 
+def _cache_limit_override() -> int | None:
+    """Return ``MEDMLX_MLX_CACHE_LIMIT_MB`` in bytes, or None when it is unset."""
+    raw = os.environ.get(CACHE_LIMIT_VARIABLE)
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip().casefold()
+    if text in {"off", "unlimited", "none"}:
+        return -1
+    if not (text.isascii() and text.isdigit()):
+        raise InvalidInputError(
+            f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
+            f"'unlimited'; got {raw!r}"
+        )
+    return int(text) << 20
+
+
 @contextmanager
 def _generation_cache_limit(
     mx: MlxRuntime, options: LesionDiffusionOptions
 ) -> Generator[int | None]:
-    """Cap free MLX buffers for memory-saving modes and restore the caller's limit."""
+    """Cap free MLX buffers for memory-saving modes and restore the caller's limit.
+
+    ``MEDMLX_MLX_CACHE_LIMIT_MB`` (MiB, or ``off``/``unlimited``/``none`` to leave the
+    current limit) replaces the mode's default cap. A stricter caller limit is kept.
+    """
     if options.vq_mode == "slab":
         cap = _SLAB_CACHE_LIMIT_BYTES
     elif options.decoder_mode == "scaled_fp16":
@@ -936,6 +962,12 @@ def _generation_cache_limit(
     else:
         yield None
         return
+    override = _cache_limit_override()
+    if override == -1:
+        yield None
+        return
+    if override is not None:
+        cap = override
     previous = mx.set_cache_limit(cap)
     try:
         limit = min(previous, cap)
