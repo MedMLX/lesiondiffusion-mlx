@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import cast
 
 import pytest
-from medmlx_core.errors import InvalidInputError
 from medmlx_core.typing import MlxRuntime
 
 from lesiondiffusion_mlx import medmlx
@@ -66,19 +65,3 @@ class _Options:
     def __init__(self, *, vq_mode: str = "whole", decoder_mode: str = "reference") -> None:
         self.vq_mode = vq_mode
         self.decoder_mode = decoder_mode
-
-
-@pytest.mark.parametrize("setting", ["-1", "1.5", "abc", "١٢"])
-def test_cache_limit_override_rejects_invalid_values(
-    monkeypatch: pytest.MonkeyPatch, setting: str
-) -> None:
-    monkeypatch.setenv("MEDMLX_MLX_CACHE_LIMIT_MB", setting)
-    fake = FakeCacheMx(1 << 30)
-    with (
-        pytest.raises(InvalidInputError, match="MEDMLX_MLX_CACHE_LIMIT_MB"),
-        medmlx._generation_cache_limit(  # pyright: ignore[reportPrivateUsage]
-            cast("MlxRuntime", fake), cast("LesionDiffusionOptions", _Options(vq_mode="slab"))
-        ),
-    ):
-        pass
-    assert fake.calls == []

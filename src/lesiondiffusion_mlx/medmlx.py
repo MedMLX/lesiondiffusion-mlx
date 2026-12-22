@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import gc
 import math
-import os
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
@@ -28,7 +27,7 @@ from medmlx_core.errors import InvalidInputError, MedmlxError, ModelExecutionErr
 from medmlx_core.files import input_file, output_targets
 from medmlx_core.outputs import artifact
 from medmlx_core.postprocess import keep_largest_component
-from medmlx_core.runtime import CACHE_LIMIT_VARIABLE, import_mlx
+from medmlx_core.runtime import bounded_cache_limit, import_mlx
 from medmlx_core.weights import weights_dir, weights_revision
 
 from lesiondiffusion_mlx._arrays import BoolArray, FloatArray, HostArray, NumericArray
@@ -930,22 +929,6 @@ def select_vq_mode(
     )
 
 
-def _cache_limit_override() -> int | None:
-    """Return ``MEDMLX_MLX_CACHE_LIMIT_MB`` in bytes, or None when it is unset."""
-    raw = os.environ.get(CACHE_LIMIT_VARIABLE)
-    if raw is None or not raw.strip():
-        return None
-    text = raw.strip().casefold()
-    if text in {"off", "unlimited", "none"}:
-        return -1
-    if not (text.isascii() and text.isdigit()):
-        raise InvalidInputError(
-            f"{CACHE_LIMIT_VARIABLE} must be a non-negative integer (MiB) or "
-            f"'unlimited'; got {raw!r}"
-        )
-    return int(text) << 20
-
-
 @contextmanager
 def _generation_cache_limit(
     mx: MlxRuntime, options: LesionDiffusionOptions
@@ -962,20 +945,8 @@ def _generation_cache_limit(
     else:
         yield None
         return
-    override = _cache_limit_override()
-    if override == -1:
-        yield None
-        return
-    if override is not None:
-        cap = override
-    previous = mx.set_cache_limit(cap)
-    try:
-        limit = min(previous, cap)
-        if limit != cap:
-            mx.set_cache_limit(limit)
+    with bounded_cache_limit(mx, cap) as limit:
         yield limit
-    finally:
-        mx.set_cache_limit(previous)
 
 
 def _execute_run(
