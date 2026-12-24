@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import argparse
-import ast
-import os
 import subprocess
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol, cast
 
+import _upstream
 import nibabel as nib
 import numpy as np
 from medmlx_core.volumes import read_volume
-from scipy.ndimage import binary_erosion, generate_binary_structure
 
 from lesiondiffusion_mlx._arrays import HostArray
 from tests._runner_cases import CENTER_CASES, organ_shape
@@ -63,24 +61,9 @@ def main() -> None:
         check=True,
         capture_output=True,
     )
-    source = args.source / "pipeline/preprocess.py"
-    tree = ast.parse(source.read_text(), filename=str(source))
-    names = {"generate_random_bbox_from_mask", "create_bbox_mask"}
-    definitions: list[ast.stmt] = [
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    if {node.name for node in definitions if isinstance(node, ast.FunctionDef)} != names:
-        raise ValueError("Pinned upstream placement definitions are missing")
-    scope: dict[str, object] = {
-        "np": np,
-        "nib": nib,
-        "os": os,
-        "binary_erosion": binary_erosion,
-        "generate_binary_structure": generate_binary_structure,
-    }
-    exec(compile(ast.Module(body=definitions, type_ignores=[]), str(source), "exec"), scope)
-    placement = cast(PlacementFn, scope["generate_random_bbox_from_mask"])
-    make_box = cast(MakeBoxFn, scope["create_bbox_mask"])
+    source = _upstream.placement(args.source)
+    placement = cast(PlacementFn, source.generate_random_bbox_from_mask)
+    make_box = cast(MakeBoxFn, source.create_bbox_mask)
     phrases = {
         "inside_parenchyma": "within the parenchymal organ",
         "protruding_from_parenchyma": "protruding from the parenchymal organ",

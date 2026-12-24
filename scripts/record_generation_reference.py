@@ -1,6 +1,6 @@
 """Record reduced upstream LesionDiffusion generation on a contrast CT crop.
 
-The adapter supplies constructors for the pinned source networks and CPU DDIM;
+``_upstream.py`` supplies constructors for the pinned source networks and CPU DDIM;
 model parameters and noise are the same reproducible inputs used by the tests.
 """
 
@@ -31,7 +31,6 @@ REVISION = "880736e2b8a4d9becdb6594da7f8af6db19d04d1"
 
 class RecordingOptions(Protocol):
     source: Path
-    reference_adapter: Path
     output: Path
 
 
@@ -113,7 +112,6 @@ def main() -> None:
         type=Path,
         default=Path.home() / ".cache/medmlx/test-data/lesiondiffusion-source",
     )
-    parser.add_argument("--reference-adapter", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("work/real-reference"))
     args = cast(RecordingOptions, parser.parse_args())
     revision = subprocess.run(
@@ -129,7 +127,7 @@ def main() -> None:
         check=True,
         capture_output=True,
     )
-    sys.path[:0] = [str(args.reference_adapter), str(args.source / "pipeline")]
+    sys.path.insert(0, str(args.source / "pipeline"))
     upstream = cast(UpstreamAdapter, importlib.import_module("_upstream"))
     torch.set_num_threads(1)
     fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/darwin-arm64/generation.npz"

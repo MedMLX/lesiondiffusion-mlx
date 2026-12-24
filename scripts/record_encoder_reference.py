@@ -45,7 +45,6 @@ class ReferenceAdapter(Protocol):
 
 class RecordingOptions(Protocol):
     source: Path
-    reference_adapter: Path
     ct: Path | None
     output: Path
 
@@ -75,7 +74,6 @@ def main() -> None:
     """Rebuild image-derived outputs with the unchanged pinned source on Torch CPU."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
-    parser.add_argument("--reference-adapter", type=Path, required=True)
     parser.add_argument("--ct", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=Path("work/real-reference"))
     args = cast(RecordingOptions, parser.parse_args())
@@ -93,7 +91,7 @@ def main() -> None:
         ["git", "-C", str(args.source), "diff", "--exit-code", "HEAD", "--", "pipeline"],
         check=True, capture_output=True,
     )
-    sys.path[:0] = [str(args.reference_adapter), str(args.source / "pipeline")]
+    sys.path.insert(0, str(args.source / "pipeline"))
     adapter = cast(ReferenceAdapter, importlib.import_module("_upstream"))
     source = adapter.data_functions(args.source)
     ct = read_volume(ct_path, dtype=np.float32).data
