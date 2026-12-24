@@ -87,9 +87,6 @@ constraint-dependencies = ["setuptools>=84.1.0", "filelock>=4.3.0", "certifi>=20
 environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
 
-[tool.uv.sources]
-medmlx-core = { git = "https://github.com/MedMLX/medmlx.git", rev = "7989cc6ba1791b75610805713e04d7150c2fd155", subdirectory = "packages/core" }
-
 [tool.ruff]
 line-length = 100
 target-version = "py313"
