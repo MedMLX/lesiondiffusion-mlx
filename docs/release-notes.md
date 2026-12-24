@@ -1,6 +1,19 @@
 # Release notes
 
-## Unreleased
+## 0.5.1
+
+Keeps the model loaded across MedMLX cohort cases and adds Python 3.14 support.
+
+### Highlights
+- **Faster cohorts.** MedMLX cohort runs load the model once instead of once per case.
+- **Python 3.14 support.** Installs on Python 3.13 and 3.14.
+
+### Fixes
+- **Problems reported before loading.** Invalid lesion requests are caught before the models load.
+- **Cache limit setting now applies.** Runs follow `MEDMLX_MLX_CACHE_LIMIT_MB` and keep any stricter limit you already set.
+
+### Upgrade notes
+- Requires [`medmlx-core` 0.3.10](https://github.com/MedMLX/medmlx/releases/tag/core-v0.3.10).
 
 ## 0.5.0
 
