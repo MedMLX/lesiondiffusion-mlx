@@ -49,7 +49,7 @@ def reference(name: str) -> dict[str, HostArray]:
         directory = Path(os.environ.get("MEDMLX_TEST_REFERENCES", str(default)))
         path = directory / f"{name}.npz"
         if not path.is_file():
-            pytest.skip(f"Missing real-reference fixture {path}")
+            raise FileNotFoundError(f"{path} is missing. Record it as described in tests/README.md")
         with np.load(path, allow_pickle=False) as fixture:
             assert fixture["upstream_revision"].item() == REFERENCE["revision"]
             arrays.update(cast(dict[str, HostArray], dict(fixture)))

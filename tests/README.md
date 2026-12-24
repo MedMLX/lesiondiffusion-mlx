@@ -27,16 +27,14 @@ Regenerate the independent references from the pinned upstream checkout:
 
 ```sh
 PYTHONPATH=. python scripts/record_placement_reference.py --source PATH_TO_LESIONDIFFUSION
-PYTHONPATH=. python scripts/record_generation_reference.py --source PATH_TO_LESIONDIFFUSION \
-  --reference-adapter PATH_TO_TORCH_REFERENCE_ADAPTER
-PYTHONPATH=.:src python scripts/record_encoder_reference.py --source PATH_TO_LESIONDIFFUSION \
-  --reference-adapter PATH_TO_TORCH_REFERENCE_ADAPTER
+PYTHONPATH=. python scripts/record_generation_reference.py --source PATH_TO_LESIONDIFFUSION
+PYTHONPATH=.:src python scripts/record_encoder_reference.py --source PATH_TO_LESIONDIFFUSION
 ```
 
 Outputs go to `work/real-reference`, outside Git. `MEDMLX_TEST_REFERENCES` selects a
 different local reference directory.
 
-- **Generation recorder:** uses Torch CPU and the `_upstream.py` reference adapter.
+- **Generation recorder:** uses Torch CPU and the constructors in `scripts/_upstream.py`.
   Its seeded reduced networks and recorded text condition are test inputs, not
   released model weights.
 - **VQ encoder and axis-order references:** use CT crops, including odd and long
