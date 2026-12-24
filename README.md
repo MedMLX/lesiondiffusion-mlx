@@ -7,7 +7,7 @@ Add synthetic lesions to CT scans and control their location, size and appearanc
 [![PyPI](https://img.shields.io/pypi/v/lesiondiffusion-mlx)](https://pypi.org/project/lesiondiffusion-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/lesiondiffusion-mlx)](https://pypi.org/project/lesiondiffusion-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/lesiondiffusion-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/lesiondiffusion-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -42,7 +42,7 @@ give the precision of each network in these measurements.
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "lesiondiffusion-mlx>=0.5.0"
+uv pip install "lesiondiffusion-mlx>=0.5.1"
 ```
 
 ## Run
@@ -205,4 +205,4 @@ medmlx describe lesiondiffusion
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.0/LICENSE). See [third-party notices](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
+[Apache-2.0](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.1/LICENSE). See [third-party notices](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
