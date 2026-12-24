@@ -580,12 +580,14 @@ def test_slab_vq_preserves_full_reconstruction_and_lesion_output(
 class _WorkingSet:
     """An MLX stand-in for a 16 GB Mac's Metal working set."""
 
+    gpu: ClassVar[object] = object()
+
     class metal:
         @staticmethod
         def is_available() -> bool:
             return True
 
-    def device_info(self) -> dict[str, int]:
+    def device_info(self, device: object = None) -> dict[str, int]:
         return {"max_recommended_working_set_size": 11_453_251_584}
 
 

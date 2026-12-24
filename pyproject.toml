@@ -7,7 +7,7 @@ name = "lesiondiffusion-mlx"
 version = "0.5.0"
 description = "Add synthetic lesions to CT with native MLX, with controls for organ, size, placement and phenotype"
 readme = "README.md"
-requires-python = ">=3.13,<3.14"
+requires-python = ">=3.13,<3.15"
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -16,6 +16,7 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
   "Topic :: Scientific/Engineering :: Image Processing",
   "Topic :: Scientific/Engineering :: Medical Science Apps.",
@@ -38,7 +39,7 @@ authors = [
   { name = "Alfredo Sandoval Jr." },
 ]
 dependencies = [
-  "medmlx-core[nifti]>=0.3.8,<0.4",
+  "medmlx-core[nifti]>=0.3.10,<0.4",
   "mlx>=0.32.5,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "nibabel>=5.3,<6",
   "numpy>=2.2,<3",
@@ -69,7 +70,7 @@ dev = [
   "pillow>=13,<14",
   "hypothesis>=6.100,<7",
 ]
-reference = ["einops==0.8.2", "omegaconf==2.3.1", "transformers==5.19.0"]
+reference = ["einops==0.8.2", "omegaconf==2.3.1", "transformers==5.25.1"]
 
 [tool.lesiondiffusion]
 reference = "src/lesiondiffusion_mlx/reference.json"

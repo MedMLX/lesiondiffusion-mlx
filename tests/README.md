@@ -1,24 +1,29 @@
-# Real CT input
+# Test inputs and references
 
-The lesion-output localization tests use an external contrast abdominal CT path
-set via `MEDMLX_TEST_CT` (and skip when unset). The selected crop includes a
-bone voxel above the decoder's 1000 HU clipping limit.
+Tests that need real data skip when it is missing. The images stay outside Git.
 
-Placement tests use a matching binary liver annotation set via
-`MEDMLX_TEST_MASK` (and skip when unset). The CT and annotation grids are checked
-before use. Hollow-organ placement branches use the liver mask as an input to
-test the branch arithmetic; they do not represent a colon annotation.
+## Real CT inputs
 
-The native runner tests use matched CT, liver and tumor crops, with the tumor
-mask path set via `MEDMLX_TEST_TUMOR` (and skip when unset). The test grid uses
-controlled 1 mm geometry, and the liver extent includes tumor voxels when the
-source stores those labels separately.
+| Variable | Used by | What it must hold |
+| --- | --- | --- |
+| `MEDMLX_TEST_CT` | Lesion-output localization tests | Contrast abdominal CT whose selected crop includes a bone voxel above the decoder's 1000 HU clipping limit |
+| `MEDMLX_TEST_MASK` | Placement tests | Matching binary liver annotation; the CT and annotation grids are checked before use |
+| `MEDMLX_TEST_TUMOR` | Native runner tests | Tumor mask matched to the CT and liver crops |
 
-The upstream comparisons in `test_source_model.py` import the pinned LesionDiffusion
-files listed in `reference.json` from `~/.cache/medmlx/test-data/lesiondiffusion-source`,
-or from `LESIONDIFFUSION_UPSTREAM_ROOT`, and skip when that directory is absent.
+- The hollow-organ placement tests use the liver mask to test the branch arithmetic.
+  It does not represent a colon annotation.
+- The runner tests use a controlled 1 mm test grid. The liver extent includes tumor
+  voxels when the source stores those labels separately.
 
-Regenerate the independent box-placement references from the pinned upstream checkout:
+## Upstream comparisons
+
+`test_source_model.py` imports the pinned LesionDiffusion files listed in
+`reference.json` from `~/.cache/medmlx/test-data/lesiondiffusion-source`, or from
+`LESIONDIFFUSION_UPSTREAM_ROOT`. It skips when that directory is absent.
+
+## Regenerating references
+
+Regenerate the independent references from the pinned upstream checkout:
 
 ```sh
 PYTHONPATH=. python scripts/record_placement_reference.py --source PATH_TO_LESIONDIFFUSION
@@ -28,12 +33,13 @@ PYTHONPATH=.:src python scripts/record_encoder_reference.py --source PATH_TO_LES
   --reference-adapter PATH_TO_TORCH_REFERENCE_ADAPTER
 ```
 
-Outputs are stored outside Git in `work/real-reference`; `MEDMLX_TEST_REFERENCES`
-selects a different local reference directory.
-The generation recorder uses Torch CPU and the `_upstream.py` reference adapter;
-its seeded reduced networks and recorded text condition are test inputs, not
-released model weights.
-VQ encoder and axis-order references use CT crops, including odd and long
-extents. Their recorder requires the Torch version recorded in the numerical
-fixtures. Explicit latent, noise, and scalar calibration arrays remain numerical
-controls.
+Outputs go to `work/real-reference`, outside Git. `MEDMLX_TEST_REFERENCES` selects a
+different local reference directory.
+
+- **Generation recorder:** uses Torch CPU and the `_upstream.py` reference adapter.
+  Its seeded reduced networks and recorded text condition are test inputs, not
+  released model weights.
+- **VQ encoder and axis-order references:** use CT crops, including odd and long
+  extents. Their recorder requires the Torch version recorded in the numerical
+  fixtures. Explicit latent, noise and scalar calibration arrays remain numerical
+  controls.

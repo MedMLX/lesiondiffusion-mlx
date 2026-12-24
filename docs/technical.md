@@ -1,17 +1,158 @@
-# Inference performance and numerical contracts
+# Technical notes
 
-The conditioned pipeline runs LMNet in FP32, LINet and VQ encoding in FP16,
-and VQ decoding in FP32. The decoder retains FP32 because its upsampling
-activation can exceed FP16's finite range. Source mode keeps its original
-arithmetic. The default sampler remains the upstream uniform, stochastic
-200-step DDIM schedule with eta 1.
+These notes cover what the speed and memory options change, how much they
+save and how the MLX pipeline compares with upstream LesionDiffusion. The
+[README](https://github.com/MedMLX/lesiondiffusion-mlx/blob/main/README.md)
+covers usage.
 
-## Fast inference
+## Option summary
 
-`sampler="dpmpp_2m"` selects deterministic DPM-Solver++ 2M. It uses exactly
-the requested number of evaluations for each stage. `lmnet_diffusion_steps`
-and `linet_diffusion_steps` can override the shared `diffusion_steps` value.
-The 200-step DDIM path remains the reference when these options are omitted.
+| Option | What it saves | What changes in the output |
+| --- | --- | --- |
+| `preset="fast"` or `sampler="dpmpp_2m"` | Median cold call 52.19 s (DDIM200) → 4.77 s (DPM10) | A different lesion than DDIM produces for the same seed |
+| `decoder_mode="scaled_fp16"` (M5 or later) | Peak MLX 5.19 → 2.60 GB; DPM10 cold call 4.77 → 3.83 s | Lesion HU differs from the FP32 decoder by at most 0.48 HU; masks identical |
+| `vq_mode="slab"` (`"auto"` selects it when needed) | Full abdominal CT peak 93.3 → 8.16 GB | 62.3 → 82.7 s; rounding-level CT differences on large grids |
+
+The default call reproduces the upstream configuration: stochastic 200-step
+DDIM with eta 1 and an FP32 decoder.
+
+## Precision by stage
+
+| Stage | Conditioned mode |
+| --- | --- |
+| LMNet (lesion mask) | FP32 |
+| VQ encoder | FP16 |
+| LINet (CT inpainting) | FP16 |
+| VQ decoder | FP32, or scaled FP16 with `decoder_mode="scaled_fp16"` |
+
+The reference decoder stays in FP32 because its upsampling activations can
+exceed the FP16 range. Source mode keeps the upstream arithmetic.
+
+## Measurement setup
+
+| Measurements | Mac | macOS | MLX | medmlx-core |
+| --- | --- | --- | --- | --- |
+| Sampler, decoder and cache studies | M5 Max, 128 GiB | 27.2 | 0.32.4 | 0.2.6 |
+| Stage peaks | M1 Max, 64 GB | 27.2.1 | 0.32.4 | 0.3.0 |
+| Slab VQ | M5 Max, 128 GiB | 27.2 | 0.32.5 | 0.3.6 |
+
+All runs used Python 3.13.17 and the released EMA weights.
+
+- **Reference workload:** AMOS case 0008, RAS 160×160×128 at 1 mm, liver
+  tumor, seed 23, conditioned inference. Generated-mask runs use a
+  30×30×20 mm box centered at voxel (80, 80, 64).
+- **Timing:** each time is a complete `run` call, including model loading,
+  compilation, sampling, both decodes and NIfTI writing. Cold calls include
+  graph compilation. Warm calls still recreate the models, as the public API
+  does. Comparisons alternate baseline and candidate in fresh processes.
+- **Memory:** peak MLX memory is the maximum active allocation from
+  `mx.get_peak_memory()` in decimal GB. It excludes MLX's free-buffer cache,
+  host preprocessing and other applications. Process footprint is a separate,
+  interval-sampled physical-memory metric.
+- **Tools:** `benchmarks/pipeline.py` runs the public pipeline on real NIfTI
+  inputs. `--capture-components` saves the LMNet scores, reference box and
+  selected component for every QC attempt (`lmnet-qc-attempt-N.safetensors`)
+  and the padded mask passed to LINet (`linet-lesion-mask.safetensors`).
+  Capture adds synchronization and I/O, so capture runs are kept apart from
+  timing runs. `attention.py`, `vq.py`, `components.py` and `sampling.py`
+  compare single components.
+
+## Peak memory
+
+On the reference workload with 200 diffusion steps, conditioned inference
+peaks at 5.36 GB and source inference at 3.09 GB on an M5 Max. Without NAX
+convolutions the conditioned run peaks at 7.58 GB (M1 Max, or M5 Max with
+`LESIONDIFFUSION_NAX_CONV=0`).
+
+The VQ decoder sets the peak. Stage peaks on the M1 Max (DDIM20,
+`output_region="full"`, 1 GiB free-cache cap):
+
+| RAS grid | LMNet | VQ encoder | LINet sampling | VQ decoder |
+| --- | ---: | ---: | ---: | ---: |
+| 160×160×128 | 2.78 GB | 3.79 GB | 2.00 GB | 7.58 GB |
+| 240×240×160 | 2.78 GB | 10.64 GB | 2.01 GB | 21.29 GB |
+| 288×288×192 | 2.78 GB | 18.38 GB | 2.02 GB | 36.77 GB |
+
+The decoder peak grows by about 2.31 GB per million voxels. The two larger
+crops come from one abdominal contrast CT, with box centers (121, 120, 87) and
+(169, 144, 119). On a full 440×440×248 abdominal grid, a single 96-channel
+FP32 activation occupies 18.4 GB, and whole-volume VQ peaked at 93.3 GB on an
+M5 Max.
+
+### VQ mode selection
+
+`vq_mode="auto"` estimates the whole-volume VQ peak on the padded 1 mm grid as
+five 96-channel activations with NAX and six without it, at four bytes per
+value (two in source mode or with `scaled_fp16`). It runs whole-volume VQ when
+the estimate fits `max_recommended_working_set_size` from `mx.device_info()`,
+and slab VQ otherwise. `details["vq_selection"]` records the estimate and the
+working set.
+
+Slab VQ requires `inference_mode="conditioned"` and
+`decoder_mode="reference"`. When the estimate does not fit and slab VQ is
+unavailable, the run stops with an error that suggests conditioned reference
+decoding, a smaller crop or `vq_mode="whole"`. Explicit `"whole"` and `"slab"`
+are used as given.
+
+### Slab VQ
+
+Slab VQ runs the same layers and codebook search as whole-volume VQ, without
+temporary files, and never builds a full-resolution 96-channel feature map.
+
+- Half-resolution layers run on whole arrays.
+- Each full-resolution layer produces axial planes on demand. A convolution
+  reads the depth planes its kernel needs from its input's rolling window, and
+  each window keeps only the planes a later reader will revisit.
+- Slabs hold about 2,097,152 voxels. The decoder reuses the first slab after
+  upsampling or a completed residual block when it fits within 1 GiB and one
+  sixteenth of the remaining MLX memory budget.
+- GroupNorm statistics accumulate over the streamed planes in the same
+  16,384-value chunks, shifts and merge order as the medmlx-core native
+  GroupNorm kernel. Each statistic matches the whole-volume value exactly
+  when whole-volume VQ uses that kernel.
+- The padded grid must hold fewer than 715,827,883 voxels.
+- The file runner caps the free MLX cache at 1 GiB and restores the caller's
+  limit afterward.
+
+### Slab VQ measurements
+
+Slab VQ cuts the peak on a full abdominal CT from 93.3 GB to 8.16 GB and adds
+about a third to the run time. On the reference crop it writes bit-identical
+outputs. On the full CT, whole-volume VQ falls back from the native GroupNorm
+kernel, so the two modes differ by floating-point rounding.
+
+| RAS grid | VQ mode | Peak MLX | Wall time | Output vs whole |
+| --- | --- | ---: | ---: | --- |
+| 160×160×128 | whole | 5.36 GB | 6.7 s | reference |
+| 160×160×128 | slab | 5.10 GB | 10.4 s | bit-identical |
+| 440×440×248 | whole | 93.3 GB | 62.3 s | reference |
+| 440×440×248 | slab | 8.16 GB | 82.7 s | rounding (below) |
+
+Runs used DDIM20, `output_region="full"` and the 30×30×20 mm liver tumor box.
+The full CT is the original 512×512×99 abdominal CT and liver annotation,
+standardized by `run` to RAS 440×440×248 with the box at (321, 198, 175).
+
+- **160×160×128:** CT arrays, lesion and organ masks and affines were
+  bit-identical. VQ encode and decode alone were also bit-identical on the
+  240×240×160 crop, where slab decoding peaked at 5.57 GB against 12.16 GB.
+- **440×440×248, why outputs differ:** a 96-channel GroupNorm group here
+  exceeds 2^24 values and is not a multiple of 16,384, so whole-volume VQ
+  cannot use the native kernel.
+- **Latents:** FP16 encoder latents differed by at most 0.0083 (mean magnitude
+  0.49). Decoding the same latent in both modes differed by at most
+  1.1×10⁻⁴ on the normalized scale.
+- **Written CT:** where a latent lies near two codebook entries, the rounding
+  selects a different entry. Outside the lesion, 13,756 of 48.0 million voxels
+  differed by more than 10 HU (maximum 188 HU, mean 0.08 HU). Inside the
+  7,614-voxel lesion the maximum difference was 5.6 HU. Lesion and organ
+  masks were identical.
+
+## Fast sampling
+
+`sampler="dpmpp_2m"` selects deterministic DPM-Solver++ 2M with exactly the
+requested number of denoiser calls per stage. `preset="fast"` sets it with 10
+steps, or 5 with a supplied lesion mask. `lmnet_diffusion_steps` and
+`linet_diffusion_steps` override the shared `diffusion_steps`.
 
 ```python
 from lesiondiffusion_mlx import run
@@ -19,7 +160,6 @@ from lesiondiffusion_mlx import run
 result = run(
     image_path="ct.nii.gz",
     organ_mask_path="liver.nii.gz",
-    weights_path="weights",
     output_dir="generated",
     organ="liver",
     lesion_type="tumor",
@@ -32,353 +172,248 @@ result = run(
 )
 ```
 
-The optional scaled decoder requires enabled NAX. It retains FP32 codebook
-selection, then uses half weights and activations. Upsampling and subsequent
-residual branches scale before half storage; normalization of scaled inputs
-uses the correspondingly scaled epsilon. This prevents the known 75,000-range
-overflow without clipping activations. The reference decoder remains available.
-LINet loads after VQ encoding finishes, and decoder weights load after LINet
-is released. These stage lifetimes reduce the peak allocation without changing
-the sampled latent or codebook selections.
+### Sampler study
 
-Measured complete consumer calls on the reference workload include model
-loading, compilation, sampling, both decodes and NIfTI writing. Warm medians
-use five timed calls after warmup for the reference configurations and three
-for the final scaled configurations. Memory is peak MLX allocation in decimal GB.
-This measures active arrays, separately from reusable allocator cache and total
-process memory.
+Two AMOS CT subjects, five matched seed, box-size and location conditions
+each, every condition run with DDIM200, DPM25 and DPM10 (30 runs, FP32
+decoder, no component capture). The ten conditions are repeated observations
+within two subjects.
 
-| Workflow | Cold | Warm median | Peak active MLX |
+| Method | Median cold time (range) | Peak MLX |
+| --- | ---: | ---: |
+| DDIM200 | 52.19 s (49.43–56.19) | 5.19 GB |
+| DPM25 | 8.38 s (7.67–8.71) | 5.19 GB |
+| DPM10 | 4.77 s (4.51–5.10) | 5.19 GB |
+| DPM10, scaled FP16 decoder, deferred loading | 3.83 s (3.67–4.04) | 2.60 GB |
+
+The median matched DDIM200/DPM10 time ratio was 11.01 with the FP32 decoder
+and 13.78 with the scaled decoder. The scaled-decoder row was measured
+separately on the same ten conditions.
+
+**DPM25 vs DPM10.** The two schedules agree closely: median mask Dice 0.9864
+(range 0.9363–0.9938), median centroid separation 0.066 mm (maximum
+0.831 mm), pooled bidirectional HD95 at most 2 mm and median CT RMSE 5.76 HU
+within the union of their lesion masks. This is agreement between DPM
+schedules. It says nothing about agreement with DDIM or about realism.
+
+**DDIM vs DPM.** LMNet generates the lesion mask, then LINet synthesizes CT
+conditioned on that mask. For thresholds 0.9 through 0.3, component selection
+keeps the largest face-connected component and picks the threshold whose
+volume is closest to the requested box. The sampler therefore changes the
+mask LINet receives.
+
+| Measure | DDIM200 | DPM25 | DPM10 |
 | --- | ---: | ---: | ---: |
-| Generated mask, DDIM200, original capture run | 55.01 s | — | 5.19 GB |
-| Generated mask, DPM25, reference decoder | 8.70 s | — | 5.19 GB |
-| Generated mask, DPM10, reference decoder | 4.57 s | 4.70 s | 5.19 GB |
-| Generated mask, DPM10, scaled FP16 and cache cap | 3.63 s | 3.52 s | 2.60 GB |
-| Supplied mask, DDIM200, reference decoder | 41.66 s | — | 5.19 GB |
-| Supplied mask, DPM5, reference decoder | 2.98 s | 2.97 s | 5.19 GB |
-| Supplied mask, DPM5, scaled FP16 and cache cap | 2.18 s | 2.01 s | 2.60 GB |
+| Volume, one condition | 4.443 mL | 2.693 mL | 2.786 mL |
+| Sphericity, one condition | 0.694 | 0.547 | 0.565 |
+| Median raw components at the selected threshold | 1 | 81.5 | 115 |
+| Median retained fraction of thresholded foreground | 100% | 96.20% | 94.37% |
+| Median fixed-ROI mean-HU change | -11.00 HU | -9.06 HU | -10.06 HU |
+| Median lesion-to-background CNR | 2.76 | 3.03 | 3.14 |
+| Median boundary-shell (1–5 mm) mean absolute change | 3.04 HU | 3.93 HU | 3.90 HU |
+| Maximum change outside the lesion mask | 56.08 HU | 65.07 HU | 59.65 HU |
 
-The original 55.01-second run includes component capture. The comparison below
-uses capture-free DDIM measurements to isolate the complete inference call.
-Final scaled-decoder warm ranges were 3.50–3.53 seconds for generated masks
-and 2.00–2.03 seconds for supplied masks. Deferring model loads reduced the
-scaled configuration's peak from 3.30 to 2.60 GB; latency was similar for
-generated masks and varied more for supplied masks.
+- Every saved mask was one face-connected component, and every case had
+  exactly one raw component of at least 50 mm³. The extra DPM components were
+  small islands, totaling at most 1.481 mL (DPM25) and 1.730 mL (DPM10). In
+  the seed-25 condition, DPM25 and DPM10 retained 71.69% and 70.19% of
+  foreground.
+- All DPM conditions selected threshold 0.3; DDIM selected 0.3–0.7. LMNet
+  scores are not calibrated probabilities. At a fixed 0.5 cutoff, DPM25/DPM10
+  median component counts fell to 3/4, raw DPM25/DPM10 Dice was 0.9859 and
+  raw DDIM/DPM10 Dice was 0.5775. The geometric difference from DDIM is
+  present before component selection.
+- The fixed ROI is the requested box intersected with the input liver. CNR
+  uses a common liver background 3–10 mm outside the union of the generated
+  masks. Per-condition contrast changes varied in direction.
+- All 30 volumes were finite and bitwise unchanged beyond the lesion's
+  33-voxel per-axis neighborhood.
+- A prompt-free nnU-Net liver model (Dataset003_Liver fold 0, eight-flip
+  augmentation) was run on the first subject's original CT and seed-26
+  outputs, with no mask or box prompt. Within the fixed ROI, its cancer-label Dice against the intended mask was
+  0.827/0.707/0.757 (DDIM200/DPM25/DPM10), with predicted volumes
+  5.343/1.780/2.904 mL. It labeled no cancer in the original CT. No manual
+  lesion annotations were available.
 
-A later comparison separated precision and loading policy in one process.
-Each configuration had one warmup followed by three timed complete calls,
-with configuration order rotated between rounds. No intermediate-array or
-process-footprint sampling ran inside these timed calls.
+### Solver reference
 
-| Decoder | Loading policy | Warm median | Peak MLX allocation |
+The solver follows Diffusers 0.42.1 at revision
+`2a1433913c7044f34fa4767dd84b28bba0bb0ecf`: epsilon prediction, second-order
+midpoint updates, rounded linspace timesteps, no thresholding and terminal
+sigma zero. Solver state and history are FP32, including promoted LINet noise
+predictions. The terminal update uses the finite first-order x0 limit.
+`benchmarks/record_dpm_reference.py` records Torch CPU fixtures covering both
+networks' alpha curves, masked and unmasked trajectories, and 4, 8 and 25
+steps. Diffusers is not a runtime dependency.
+
+## Scaled FP16 decoder
+
+`decoder_mode="scaled_fp16"` needs NAX (M5 or later). It keeps FP32 codebook
+selection and then runs the decoder in half precision. Upsampling and the
+following residual branches are scaled before half storage, and normalization
+of scaled inputs uses a matching scaled epsilon. This avoids the known
+75,000-range overflow without clipping. LINet loads after VQ encoding
+finishes, and decoder weights load after LINet is released.
+
+### Speed and memory
+
+Reference workload, five warm calls (three for the scaled rows):
+
+| Mask | Sampler | Decoder | Cold | Warm median | Peak MLX |
+| --- | --- | --- | ---: | ---: | ---: |
+| Generated | DDIM200 | FP32 | 55.01 s | — | 5.19 GB |
+| Generated | DPM25 | FP32 | 8.70 s | — | 5.19 GB |
+| Generated | DPM10 | FP32 | 4.57 s | 4.70 s | 5.19 GB |
+| Generated | DPM10 | scaled FP16 | 3.63 s | 3.52 s | 2.60 GB |
+| Supplied | DDIM200 | FP32 | 41.66 s | — | 5.19 GB |
+| Supplied | DPM5 | FP32 | 2.98 s | 2.97 s | 5.19 GB |
+| Supplied | DPM5 | scaled FP16 | 2.18 s | 2.01 s | 2.60 GB |
+
+The 55.01 s DDIM200 run included component capture; the capture-free sampler
+study measured 52.19 s. Scaled warm ranges were 3.50–3.53 s (generated) and
+2.00–2.03 s (supplied).
+
+Half precision gives the speedup, and deferred loading lowers the peak
+further. One process, one warmup and three timed calls per configuration, order
+rotated between rounds:
+
+| Decoder | Loading | Warm median | Peak MLX |
 | --- | --- | ---: | ---: |
-| Reference FP32 | Eager | 4.896 s | 5.186 GB |
-| Reference FP32 | Deferred | 4.897 s | 5.186 GB |
+| FP32 | Eager | 4.896 s | 5.186 GB |
+| FP32 | Deferred | 4.897 s | 5.186 GB |
 | Scaled FP16 | Eager | 3.983 s | 3.301 GB |
 | Scaled FP16 | Deferred | 4.035 s | 2.604 GB |
 
-The precision change accounts for the observed latency improvement. Deferral
-reduces the scaled path's memory peak without a consistent latency benefit.
-Before cache tuning, the scaled configuration's warm medians ranged from
-3.66 to 4.08 seconds between measurement series; the interleaved comparison
-measured 4.04 seconds.
+Releasing LINet and its sampler drops active allocation from 746.8 MB before
+sampling to 36.2 MB.
 
-Separate synchronized allocator traces showed active MLX allocation falling
-from 746.812 MB before sampling to 36.170 MB after deleting LINet and its
-sampler. Nominal retained weight-array storage fell from 735.449 to 28.968 MB.
-Clearing the allocator cache then left active allocation unchanged; decoder
-preparation raised it to 51.489 MB. Pipeline return left 16 bytes of active MLX
-allocation and 3.048 GB of cache; an explicit cache clear emptied the cache.
-These counters describe array lifetimes and reusable MLX cache, separately
-from process footprint or operating-system memory release.
+### Free-buffer cache cap
 
-Before cache tuning, interval-sampled process physical footprint was
-11.337 GB for eager FP32 and 11.168 GB for deferred scaled FP16, about 1.5%
-lower. Released sampling buffers accumulated in MLX's free cache, which
-reached 10.681 GB in the instrumented scaled run before its stage-boundary
-clear. The 49.8% reduction in peak active MLX allocation therefore did not
-mean that total RAM was halved.
-
-The native MLX free-cache limit was evaluated in fresh processes at the
-default limit and at 4, 2, 1 and 0 GiB. Every saved array and affine was exact
-across all 23 screening and confirmation calls. Four GiB gave the largest
-process-memory reduction without an established latency cost: confirmation
-physical-footprint peaks were 11.124 GB at the native default and 6.907 GB
-with the cap, a 37.9% reduction. Active peak allocation remained 2.604 GB.
-Confirmation warm medians were 3.606 and 3.491 seconds respectively; screening
-reversed the small timing difference. Lower cache limits reduced memory
-further but increased the measured latency.
-
-The native API is
+Peak MLX memory counts live arrays only. Freed buffers stay in MLX's cache,
+so process memory can be far higher: with the default cache limit, the scaled
+decoder's process footprint peaked at 11.124 GB against a 2.604 GB active
+peak. Scaled-decoder runs therefore cap the free cache at 4 GiB during
+generation with
 [`mlx.core.set_cache_limit`](https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.set_cache_limit.html).
-It limits reusable free buffers rather than live arrays. Scaled-decoder runs
-scope a 4 GiB cap to native generation, preserve an existing tighter caller
-limit and restore the prior limit on return or failure. The measured process
-footprint is an interval-sampled physical-memory metric, distinct from active
-array allocation.
+The cap keeps a tighter caller limit and restores the previous limit on
+return or failure.
 
-Public-run integration measurements used no external cache setter. Generated
-DPM10 measured 3.627 seconds cold, 3.522 seconds warm median and a 6.907 GB
-process-footprint peak. Supplied-mask DPM5 measured 2.176 seconds cold,
-2.008 seconds warm median and a 6.896 GB process-footprint peak. Both retained
-the 2.604 GB active peak, recorded the 4 GiB applied cap and reproduced every
-saved array and affine exactly across eight calls. Public runner tests cover
-preserving tighter caller limits and restoring them after native failures.
+| Cache limit | Process footprint peak | Warm median |
+| --- | ---: | ---: |
+| MLX default | 11.124 GB | 3.606 s |
+| 4 GiB | 6.907 GB | 3.491 s |
 
-Changing sampler or step count changes the generated trajectory. On the
-initial case, DPM10 versus DPM25 had mask Dice 0.9899 and centroid displacement
-0.086 mm. Those describe convergence between DPM configurations, rather than
-agreement with stochastic DDIM or image realism. The scaled decoder retained
-the exact mask and codebook selections; lesion HU mean absolute error versus
-the FP32 decoder was about 0.12 HU, with a maximum below 0.5 HU. Whole-volume
-maximum error was 2.18 HU; distant input voxels were still exact.
-The maximum was outside the lesion, at voxel (32, 47, 34), exactly 33 voxels
-from the mask in per-axis distance and 50.78 mm in Euclidean distance. Within
-the permitted region, absolute-error P95/P99/P99.9 were 0.306/0.345/0.378 HU;
-within the lesion they were 0.270/0.333/0.402 HU. Both decoder outputs were
-bitwise unchanged beyond the permitted region.
+Every saved array and affine was identical at the default limit and at 4, 2,
+1 and 0 GiB across 23 calls. Lower caps saved more memory and were slower.
+Through the public `run` with no external cache setting, generated DPM10
+peaked at 6.907 GB process footprint and supplied-mask DPM5 at 6.896 GB.
 
-The scaled decoder was then compared with the reference decoder across all
-ten DPM10 conditions in the two-subject study below. Masks and affines matched
-exactly, every output was finite, and both configurations preserved all input
-voxels beyond the permitted region. Lesion MAE ranged from 0.1137 to
-0.1163 HU; lesion maximum error ranged from 0.3934 to 0.4786 HU.
+### Accuracy
 
-| Absolute-error metric | Lesion: largest per-condition value | Permitted region: largest per-condition value |
+Masks, affines and codebook selections match the FP32 decoder exactly, every
+output is finite, and voxels beyond the permitted region are unchanged.
+Across the ten DPM10 conditions of the sampler study, lesion MAE was
+0.1137–0.1163 HU.
+
+| Absolute error, worst condition | Lesion | Permitted region |
 | --- | ---: | ---: |
 | P95 | 0.277 HU | 0.316 HU |
 | P99 | 0.345 HU | 0.382 HU |
 | P99.9 | 0.441 HU | 2.200 HU |
 | Maximum | 0.479 HU | 3.852 HU |
 
-The largest observed error was outside the lesion in the second subject, at
-voxel (120, 79, 95): input 544.632 HU, reference 544.686 HU and scaled
-548.538 HU. Its distance from the lesion was 32 voxels per axis at most
-(32.98 mm Euclidean), inside the permitted region. The HU transform maps
-normalized decoder values above 0.8 with slope 4000 HU per unit, six times
-the slope used for -200 to 200 HU. High-attenuation voxels therefore amplify
-normalized decoder errors more strongly than values in the central HU range.
+The largest error was outside the lesion in a high-attenuation voxel (input
+544.632 HU, FP32 544.686 HU, scaled 548.538 HU), 32.98 mm from the lesion.
+Above 0.8 normalized units the HU transform has a slope of 4000 HU per unit,
+six times its slope between -200 and 200 HU, so dense voxels amplify decoder
+rounding.
 
-Intermediate stability captures covered generated and reconstruction decodes
-for the initial condition and the condition with the largest HU error.
-All 88 recorded stored tensors were finite. Scaled upsampling maxima were
-11,216 and 11,736; the largest recorded activation was 11,808, below FP16's
-finite limit of 65,504. Four direct FP32 selected-latent-to-half casts covered
-6,553,600 elements with no nonzero values becoming zero. Stored half
-subnormals, down to 2^-24, and some zeros were observed. These captures
-characterize stored representations; fused arithmetic temporaries were not
-separately observed. Existing native tests also exercise a 75,000-valued
-FP32 branch scaled before half storage and residual addition.
+Intermediate captures of the first condition and the worst condition found
+all 88 stored tensors finite. The largest recorded activation was 11,808,
+below the FP16 limit of 65,504. Casting the selected FP32 latents to half
+turned no nonzero value into zero across 6,553,600 elements. Native tests
+cover a 75,000-valued FP32 branch scaled before half storage and residual
+addition.
 
-The solver reference is Diffusers 0.42.1 at revision
-`2a1433913c7044f34fa4767dd84b28bba0bb0ecf`: epsilon prediction, second-order
-midpoint updates, rounded linspace timesteps, no thresholding and terminal
-sigma zero. Solver state and history are FP32, including promoted LINet noise
-predictions. The terminal update uses the finite first-order x0 limit. Compact
-independent Torch CPU recordings cover both networks' stored alpha curves,
-masked and unmasked trajectories, and 4, 8 and 25 steps. The fixture recorder
-is `benchmarks/record_dpm_reference.py`; Diffusers is not a runtime dependency.
+## Implementation notes
 
-## Repeated inference
+- **Compiled DDIM step:** conditioned inference compiles input construction,
+  the denoiser and the update into one step. Random draws stay outside the
+  compiled graph: one initial draw and one per step, also when eta is zero.
+  Each step evaluates before the next to bound activation memory.
+- **Denoiser binding:** each binding evaluates the fixed text projection and
+  cross-attention keys and values once and assumes fixed weights and dtype.
+  Bindings are rebuilt for each request.
+- **NAX attention:** on M5 and later, FP16 self-attention uses 32-wide NAX
+  heads. Q/K products, online softmax state and output accumulation are FP32;
+  probabilities and the output round to FP16. Short contexts use padded MLX
+  SDPA. `LESIONDIFFUSION_NAX_CONV=0` disables NAX convolution and NAX
+  attention.
+- **VQ search:** four-channel native search keeps each position's best
+  distance and first matching index in a SIMD group without building the
+  position-by-codebook distance matrix. It preserves dtype rounding and the
+  source's `z + (selected - z)` expression and caches codebook norms per
+  codebook array. Other configurations use chunked lookup.
+- **Weight loading:** MLX 0.32.4 reads the safetensors header and loads tensors
+  lazily, so filtering stages before evaluation skips unrelated weights.
 
-Conditioned inference prepares a compiled DDIM step that includes input
-construction, the denoiser and the update. Random draws remain outside the
-compiled graph, with one initial draw and one draw per step, including when
-eta is zero. Each step evaluates before the next to bound activation memory.
-The source sampler remains available for source reproduction.
+## Upstream comparison
 
-Each denoiser binding evaluates the fixed text projection and cross-attention
-keys and values once. A binding owns these arrays and assumes its weights and
-dtype remain fixed. Self-attention always uses the evolving image. Bindings
-are recreated for each request; the public runner still loads models and
-constructs compiled callables for each invocation.
+Upstream inference passes the whole preprocessed CT to the FP16 VQ encoder.
+LMNet processes a 64×152×152 window around each box. LINet samples 64×64×64
+latent windows (128×128×128 CT) and inserts them into the full latent.
+`split_quantize=True` searches the codebook in four pieces and decodes the
+whole quantized volume on one CUDA device. Sources:
+[LINet configuration](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/configs/diffusion/lesiondiffusion_test.yaml),
+[sampling and latent replacement](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/ldm/models/diffusion/ddpm.py#L2662-L2896),
+[VQ decode](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/ldm/models/autoencoder.py#L398-L453).
 
-On supported M5 hardware, FP16 self-attention uses 32-wide NAX heads directly.
-Q/K products, online softmax state and output accumulation use FP32;
-probabilities supplied to NAX and the returned output round to FP16.
-Short-context attention retains padded MLX SDPA. The original FP32 attention
-path remains in place. `LESIONDIFFUSION_NAX_CONV=0` disables both NAX
-convolution and NAX attention.
-
-Four-channel native VQ search keeps each position's best distance and first
-matching index in a SIMD group. It avoids the position-by-codebook distance
-matrix, preserves dtype rounding and the source's `z + (selected - z)`
-expression, and reuses codebook norms until the codebook array is replaced.
-Other configurations retain chunked lookup. Codebook arrays are immutable
-during an inference binding.
-
-## Sampler, morphology and spatial changes
-
-A comparison used two AMOS CT subjects, with five matched seed, box-size and
-location conditions per subject. Each condition ran DDIM200, DPM25 and DPM10
-with the reference FP32 decoder and component capture disabled: 30 complete
-runs. The ten conditions are repeated observations within two subjects.
-The scaled-decoder follow-up used the same ten DPM10 conditions, reusing the
-matching initial scaled result and running the other nine conditions.
-
-| Method | Median cold time (range) | Peak MLX allocation |
-| --- | ---: | ---: |
-| DDIM200 | 52.19 s (49.43–56.19) | 5.19 GB |
-| DPM25 | 8.38 s (7.67–8.71) | 5.19 GB |
-| DPM10 | 4.77 s (4.51–5.10) | 5.19 GB |
-| DPM10, scaled FP16 and deferred loading | 3.83 s (3.67–4.04) | 2.60 GB |
-
-The median matched DDIM200/DPM10 time ratio was 11.01 with the reference
-decoder and 13.78 with the scaled decoder and deferred loading. These compare
-complete cold calls; the follow-up measurements were collected separately
-from the initial sampler study. DPM25 and DPM10 masks
-had median Dice 0.9864 (range 0.9363–0.9938), median centroid separation
-0.066 mm (maximum 0.831 mm), and pooled bidirectional boundary HD95 at most
-2 mm. CT RMSE within the union of their lesion masks had median 5.76 HU.
-These quantify agreement between the two DPM schedules.
-
-LMNet generates a lesion mask before LINet synthesizes CT conditioned on that
-mask. For thresholds 0.9 through 0.3, component selection keeps the largest
-face-connected component and chooses the threshold whose retained volume is
-closest to the requested box volume. Thus sampler and component selection
-both affect the mask passed to LINet; generated CT attenuation cannot cause
-an earlier LMNet mask to change.
-
-Retained morphology differed between DDIM and DPM. For one condition,
-DDIM200/DPM25/DPM10 voxel volumes were 4.443/2.693/2.786 mL and sphericities
-were 0.694/0.547/0.565. All saved masks were one face-connected component,
-as imposed by component selection. Mesh facets display voxel geometry.
-Surface-to-volume ratio also depends on lesion size. AMOS organ labels do
-not supply reference lesion annotations for these synthetic insertions.
-
-Replaying all 30 LMNet stages with raw capture reproduced every final mask
-exactly. At the source-selected threshold, median raw component counts were
-1/81.5/115 for DDIM200/DPM25/DPM10; median retained fractions of thresholded
-foreground were 100%/96.20%/94.37%. Every case had exactly one component of
-at least 50 mm³. The other DPM components were small islands, whose combined
-discarded volume reached 1.481/1.730 mL. In the seed-25 condition, DPM25 and
-DPM10 retained 71.69% and 70.19% of foreground.
-
-All DPM conditions selected threshold 0.3; DDIM selected thresholds 0.3–0.7.
-The continuous LMNet scores are not calibrated probabilities. Comparing a
-fixed cutoff of 0.5 reduced DPM25/DPM10 median component counts to 3/4, with
-median retained fractions above 99.9%. DPM25/DPM10 raw-mask Dice remained
-high before component selection: median 0.9788 at the selected cutoff and
-0.9859 at cutoff 0.5. At cutoff 0.5, raw DDIM/DPM10 Dice was only 0.5775.
-Thus the sampler-dependent geometry persists before component selection and
-under a common cutoff; the reported island counts also depend strongly on
-threshold. No threshold or component-selection behavior was changed.
-
-Attenuation was evaluated both within each generated lesion and in a fixed
-ROI shared by the methods: requested box intersected with the input liver.
-Median mean-HU changes in that fixed ROI were -11.00/-9.06/-10.06 HU for
-DDIM200/DPM25/DPM10. Absolute lesion-to-background CNR medians were
-2.76/3.03/3.14, using a common liver background 3–10 mm outside the union of
-the generated masks. Per-condition contrast changes varied in direction.
-Neither CNR nor agreement with another sampler establishes lesion realism.
-
-All 30 volumes were finite and bitwise unchanged beyond the mask's defined
-33-voxel per-axis neighborhood. Inside the 1–5 mm Euclidean boundary shell,
-median mean absolute CT changes were 3.04/3.93/3.90 HU. Maximum changes
-outside the lesion mask reached 56.08/65.07/59.65 HU across conditions, so
-the low whole-volume mean does not describe every boundary voxel. The
-existing spatial blending is retained.
-
-A prompt-free nnU-Net liver/cancer model, Dataset003_Liver fold 0 with
-eight-flip augmentation, was applied to the original CT and all three
-seed-26 outputs from the first subject. It received no generated mask or
-box prompt. Within the fixed requested box intersected with the input liver,
-cancer-label Dice against each intended mask was 0.827/0.707/0.757 for
-DDIM200/DPM25/DPM10; predicted volumes were 5.343/1.780/2.904 mL. The original
-CT produced no cancer-labelled voxels. This measures independent model
-agreement on one partial CT crop; manual lesion annotations were unavailable.
-
-## Measurement protocol
-
-The reference workload is AMOS case 0008, a RAS 160 × 160 × 128 volume at
-1 mm spacing, liver tumor, seed 23, conditioned inference and 200 DDIM steps.
-Generated-mask runs use a 30 × 30 × 20 mm box centered at voxel (80, 80, 64).
-Lesion output includes both decoder passes and NIfTI writing.
-
-The paired qualification uses an Apple M5 Max with 128 GiB unified memory, macOS 27.2,
-Python 3.13.17, MLX 0.32.4 and medmlx-core 0.2.6. Comparisons serialize GPU
-work, evaluate completed outputs, and alternate baseline and candidate in
-fresh processes. Cold calls include graph compilation; subsequent calls warm
-runtime caches while still recreating the models, as the public API does.
-Isolated denoiser measurements separate first-call compilation from warmed
-execution. Peak MLX allocation and process footprint are different metrics.
-Earlier Metal captures, tile and decoder experiments, and precision and
-schedule exploration used medmlx-core 0.2.5. Its relevant runtime, convolution
-and normalization sources match the 0.2.6 qualification runtime.
-
-The benchmark helpers live in `benchmarks/`. `pipeline.py` accepts real NIfTI
-inputs, optional supplied lesion masks, output regions and component capture.
-`pipeline_case.py` exposes the public pipeline to a function benchmark runner.
-Its evidence sidecars record the source revision and complete development
-patch, runtime configuration, stage records and actual step counts. Capturing
-component arrays adds synchronization and I/O, so capture runs are separate
-from throughput measurements.
-With `--capture-components`, each `lmnet-qc-attempt-N.safetensors` stores
-continuous scores before thresholding, the reference box and the selected
-component. `linet-lesion-mask.safetensors` stores the full padded mask supplied
-to LINet in source and RAS array order. These host-boundary captures work for
-both samplers and include every LMNet QC attempt.
-
-`attention.py`, `vq.py`, `components.py` and `sampling.py` provide component
-comparisons. The sampling cadence sweep is exploratory and uses a fixed-noise
-trajectory; it does not replace measurements of the production sampler.
+The upstream v2 writer maps the whole decoded CT back to HU and writes the VQ
+reconstruction outside the lesion. The intensity transform covers -1000 to
+1000 HU and its inverse clips to that range, so bone above 1000 HU and air
+below -1000 HU are lost. In MLX, `output_region="full"` and
+`raw_synthetic_ct.nii.gz` match that whole-volume behavior. `"lesion"` keeps
+the input outside its changed region, and `"box"` keeps it outside the box
+and its feather. Sources:
+[output writer](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/inference/models.py#L310-L323),
+[v2 inference wrapper](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/inference/models.py#L631-L678).
 
 ## Correctness
 
-The 200-step generated-mask workload produced identical saved synthetic CT,
-raw reconstruction, lesion and organ masks, spatial affines and final MLX RNG
-state against the retained original conditioned implementation. This checks
-one case and seed. Compiled arithmetic and native FP16 attention can change
-intermediate floating-point values, so endpoint equality on this case does
-not establish bitwise equality for every trajectory.
+- **Original implementation:** the 200-step generated-mask workload wrote
+  identical synthetic CT, raw reconstruction, lesion and organ masks, affines
+  and final RNG state. This covers one case and seed. Compiled arithmetic and
+  native FP16 attention can change intermediate values on other trajectories.
+- **Previous release (0.4.1):** the default call on the reference workload
+  writes the same CT and masks. On a 184×184×52 contrast abdominal crop with
+  `output_region="lesion"`, masks are identical and the CT differs by at most
+  4.3 HU in 32 voxels.
+- **Attention:** tests compare against FP64 softmax, with a 2e-5 absolute
+  bound for FP32 and 2e-3 absolute and relative for FP16.
+- **VQ selection:** selection and straight-through values must agree exactly,
+  including ties and strided batches.
+- **Compositing:** the original CT is kept outside the lesion's 33-voxel
+  neighborhood, and finite checks run on the sampled latent and the outputs.
 
-Attention tests compare against independent FP64 softmax calculations. FP32
-retains its 2e-5 absolute bound. FP16 uses the existing model-equivalence
-bound, absolute and relative tolerance 2e-3. VQ selection and straight-through
-values require exact agreement, including ties and strided batches.
+## Rejected candidates
 
-Lesion compositing still keeps the original CT outside its defined
-33-voxel neighborhood. Full and box output contracts are unchanged. Finite
-checks remain at sampled-latent and output boundaries.
+A LINet Metal System Trace showed 99.079% GPU activity with no idle gap of
+1 ms or more. The CPU queued work ahead of the GPU. Shader timings and bandwidth counters
+were unavailable, so compute and bandwidth limits remain unseparated.
 
-## Hardware findings and rejected candidates
-
-A sustained LINet Metal System Trace measured 99.079% selected-process GPU
-activity within its active span, with no idle gap of 1 ms or more. The CPU was
-queuing work ahead of the GPU. This supports targeting work performed on the
-GPU rather than assuming substantial host starvation.
-
-The captured forward contained 485 dispatches, including native NAX
-convolution and MLX's NAX SDPA. Head padding and skip concatenations generated
-real copy dispatches. Their logical byte counts describe copies, rather than
-measured DRAM traffic. Shader timings and hardware bandwidth/arithmetic
-counters were unavailable on this profiling configuration, so compute versus
-bandwidth limitation and the physical throughput ceiling remain unresolved.
-
-Several measured candidates were retained only as experiments:
-
-| Candidate | Finding | Decision |
+| Candidate | Finding | Kept instead |
 | --- | --- | --- |
-| Batch-two FP32 decoding | About 1.155 versus 1.154 seconds; peak 5.18 versus 10.25 GB | Keep sequential decoding |
-| Smaller NAX row tiles | Exact outputs, about 4% slower on the measured LINet forward | Keep existing tiles |
-| Two-input skip packing and projection | Exact outputs, lower footprint, no supported throughput gain | Keep existing concatenation |
-| Longer evaluation cadence / asynchronous sampling | No established production-path gain; some runs slower | Keep every-step evaluation |
-| Selective safetensors loading | MLX already reads only evaluated tensor data; loading and conditioning were a small fraction of runtime | Keep native loading |
+| Batch-two FP32 decoding | 1.155 vs 1.154 s; peak 10.25 vs 5.18 GB | Sequential decoding |
+| Smaller NAX row tiles | Exact outputs, about 4% slower on LINet | Existing tiles |
+| Two-input skip packing and projection | Exact outputs, lower footprint, no throughput gain | Concatenation |
+| Longer evaluation cadence, asynchronous sampling | No gain on the production path; some runs slower | Every-step evaluation |
+| Selective safetensors loading | MLX already reads only evaluated tensors | Native loading |
+| FP16 LMNet | 14 mask voxels changed (Dice 0.998612) | FP32 LMNet |
+| BF16 LMNet | 92 mask voxels changed (Dice 0.990868) | FP32 LMNet |
+| Fewer DDIM steps | Different lesions (table below) | 200 steps or DPM |
 
-MLX 0.32.4's safetensors loader reads the header and constructs lazy tensor
-loads. Filtering stages before evaluation avoids reading unrelated tensor
-storage. Reopening the bundle repeats header parsing and lazy-node creation,
-not a complete read of all model weights.
-
-## Precision and schedule experiments
-
-One-case LMNet experiments kept the 200-step schedule and FP32 sampler state.
-FP16 changed 14 mask voxels (Dice 0.998612); BF16 changed 92 (Dice 0.990868).
-Neither replaces the FP32 reference. These dtype experiments compare complete
-network arithmetic paths and do not isolate weight precision alone.
-
-The reduced-step experiment measured the following morphology changes against
-the 200-step generated lesion:
+DDIM with fewer steps changes the generated lesion against the 200-step
+result. The upstream schedule can run more steps than requested:
 
 | Requested steps | Actual steps | Mask Dice | Volume change | Centroid displacement |
 | ---: | ---: | ---: | ---: | ---: |
@@ -387,155 +422,3 @@ the 200-step generated lesion:
 | 75 | 77 | 0.5887 | +44.73% | 5.559 mm |
 | 100 | 100 | 0.5696 | +15.36% | 5.030 mm |
 | 150 | 167 | 0.8678 | +8.90% | 1.040 mm |
-
-The upstream schedule can produce more steps than requested. Equal seeds do
-not align random trajectories across schedules. These results demonstrate
-changed lesions and do not establish quality equivalence. Every measured
-output remained finite and retained distant anatomy exactly.
-
-## Remaining work
-
-1. Obtain supported shader timing and hardware counters to distinguish
-   arithmetic throughput, memory traffic and occupancy limits.
-2. Extend the two-subject sampler study and qualify the scaled decoder across
-   additional input geometries, lesion sizes and locations. Compare generated
-   morphology with independently annotated real lesions.
-3. Evaluate crop-scoped VQ as a separate inference configuration. Spatial
-   GroupNorm changes with the crop, and a crop-only path cannot silently
-   replace the full raw reconstruction artifact.
-4. Consider persistent runtimes for repeated requests when their measured
-   loading and compilation cost justifies the retained memory.
-5. Evaluate distillation as model-quality research with multiple cases and
-   seeds, rather than an equivalent scheduler rewrite.
-
-## Default-path parity with the previous release
-
-On the AMOS 0008 160×160×128 crop, the default call (DDIM, 200 steps, seed 23, a
-30×30×20 mm liver tumor box at (80, 80, 64)) writes the same synthetic CT, lesion mask
-and organ mask as 0.4.1 on an M5 Max. On a 184×184×52 contrast abdominal CT crop
-resampled to RAS 1 mm, with `output_region="lesion"`, the masks are identical and the
-synthetic CT differs from 0.4.1 by at most 4.3 HU in 32 voxels.
-
-## Peak memory
-
-Peak MLX memory is the maximum active allocation reported by `mx.get_peak_memory()`
-in decimal GB. It excludes the allocator's free-buffer cache, host preprocessing and
-other applications. On the AMOS 0008 RAS 160×160×128 crop with 200 diffusion steps,
-conditioned inference peaks at 5.36 GB and source inference at 3.09 GB on an M5 Max.
-Without NAX convolutions the conditioned run peaks at 7.58 GB, on the M1 Max (see
-below) and on the M5 Max with `LESIONDIFFUSION_NAX_CONV=0`. On the full
-440×440×248 abdominal CT grid, the whole-volume conditioned run (DDIM20) peaked at
-93.3 GB on an M5 Max with MLX 0.32.5 at `caec674`, in two runs.
-
-### Upstream inference
-
-The pinned inference configuration passes the whole preprocessed CT to the FP16 VQ
-encoder. LMNet processes a 64×152×152 window around each selected box. LINet samples
-64×64×64 latent windows corresponding to 128×128×128 CT windows, then inserts the
-results into the complete latent. `split_quantize=True` searches the codebook in four
-pieces, joins the results and sends the whole quantized volume to the next CUDA
-device for a single decode. The configured 3D pipeline leaves `patch_distributed_vq`
-unset. The inherited unfold/fold branch uses two spatial dimensions.
-[LINet inference configuration](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/configs/diffusion/lesiondiffusion_test.yaml),
-[sampling and latent replacement](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/ldm/models/diffusion/ddpm.py#L2662-L2896),
-[VQ decode](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/ldm/models/autoencoder.py#L398-L453).
-
-The v2 writer converts the decoded CT to NumPy, restores orientation and maps
-intensities back to HU over the entire array. Outside the lesion it writes the VQ
-reconstruction of the surrounding anatomy. The MLX `"full"` output and the
-`raw_image` from the regional modes have the same whole-volume coverage. The CT
-intensity transform maps -1000 to 1000 HU onto the VQ's input range and its inverse
-clips to the same interval, so `"full"` and `raw_synthetic_ct.nii.gz` hold values
-clipped to [-1000, 1000] HU: bone above 1000 HU and air below -1000 HU do not
-survive. The `"lesion"` output keeps the input's values outside its changed region,
-and `"box"` outside the box and its feather.
-[Upstream output writer](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/inference/models.py#L310-L323),
-[v2 inference wrapper](https://github.com/HengruiTianSJTU/LesionDiffusion/blob/880736e2b8a4d9becdb6594da7f8af6db19d04d1/pipeline/inference/models.py#L631-L678).
-
-### Whole-volume stage peaks on M1 Max
-
-The measurements used an M1 Max with 64 GB, macOS 27.2.1, Python 3.13.17,
-MLX 0.32.4, medmlx-core 0.3.0 and the released EMA weights. Each run used
-conditioned inference, `output_region="full"`, DDIM20, seed 23 and a
-30×30×20 mm liver tumor box. The small crop is AMOS 0008. The other crops
-are from the same abdominal contrast CT volume. The box centers were (80, 80, 64),
-(121, 120, 87) and (169, 144, 119) on their 1 mm RAS grids.
-
-Stage profiles used one fresh process per crop at `10bac01` with a 1 GiB
-MLX free-cache cap. Each measurement synchronized and reset the peak before
-its stage. The LINet column covers sampling. The decoder column includes HU
-conversion and transfer to the host. The swap-out counter stayed constant
-across all three runs.
-
-| RAS grid | LMNet | VQ encoder | LINet sampling | VQ decoder |
-| --- | ---: | ---: | ---: | ---: |
-| 160×160×128 | 2.78 GB | 3.79 GB | 2.00 GB | 7.58 GB |
-| 240×240×160 | 2.78 GB | 10.64 GB | 2.01 GB | 21.29 GB |
-| 288×288×192 | 2.78 GB | 18.38 GB | 2.02 GB | 36.77 GB |
-
-The VQ decoder set the peak at each size, growing by about 2.31 GB per million
-voxels. A single 96-channel FP32 activation at 440×440×248 occupies 18.4 GB.
-Splitting a convolution and concatenating its outputs still materializes that
-activation, so slab VQ never builds a full-resolution 96-channel feature.
-
-### VQ mode selection
-
-`vq_mode="auto"` estimates the whole-volume VQ peak as five 96-channel
-activations with NAX (M5 Max table below) and six without it (the M1 Max table, 2.31 GB
-per million voxels) on the padded 1 mm grid (four bytes per value, two in source mode or
-with `scaled_fp16`). It runs whole-volume VQ when the estimate fits
-`max_recommended_working_set_size` from `mx.device_info()`, and slab VQ otherwise.
-When slab VQ is unavailable (source mode or `scaled_fp16`), the run stops with an
-error that names conditioned reference decoding, cropping, or `vq_mode="whole"`.
-`details["vq_selection"]` records the estimate and the working set. Explicit
-`"whole"` and `"slab"` are used as given.
-
-### Slab VQ
-
-`vq_mode="slab"` runs the same VQ layers and codebook search as conditioned
-`vq_mode="whole"`, using the FP16 encoder and FP32 decoder, without temporary
-files. Half-resolution layers run on whole arrays. Each full-resolution layer is a
-node in a lazy graph that produces axial planes on demand: a convolution reads the
-depth planes its kernel needs from its input's rolling window, and each window keeps
-only the planes that a later reader will revisit. Slabs hold about 2,097,152
-voxels. The decoder reuses the first slab after upsampling or a completed
-residual block when it fits within 1 GiB and one sixteenth of the remaining
-MLX memory budget. Earlier layers resume at the first plane required by a
-reader's halo. GroupNorm statistics are accumulated over the streamed planes in the same
-16,384-value chunks, shifts and merge order as the medmlx-core native GroupNorm
-kernel, so each statistic matches the whole-volume value exactly when whole-volume
-VQ uses that kernel. The padded grid must hold fewer than 715,827,883 voxels. The
-file runner caps the free MLX cache at 1 GiB and restores the caller's limit after
-native generation. `"slab"` requires `inference_mode="conditioned"` and
-`decoder_mode="reference"`.
-
-### Slab measurements on M5 Max
-
-The runs used an M5 Max with 128 GiB, macOS 27.2, Python 3.13.17, MLX 0.32.5,
-medmlx-core 0.3.6 and the released EMA weights, with conditioned inference,
-`output_region="full"`, DDIM20, seed 23 and a 30×30×20 mm liver tumor box. The
-160×160×128 crop is from the reference abdominal CT with the box at (80, 80, 64). The full abdominal run
-used the original 512×512×99 CT and liver annotation, standardized by `run` to RAS
-440×440×248 with the box at (321, 198, 175). Each wall time covers a fresh `run`
-call through synchronization, including geometry preparation, weight loading,
-diffusion and NIfTI writing, measured with `benchmarks/pipeline.py`.
-
-| RAS grid | VQ mode | Peak MLX | Wall time | Output vs whole |
-| --- | --- | ---: | ---: | --- |
-| 160×160×128 | whole | 5.36 GB | 6.7 s | reference |
-| 160×160×128 | slab | 5.10 GB | 10.4 s | bit-identical |
-| 440×440×248 | whole | 93.3 GB | 62.3 s | reference |
-| 440×440×248 | slab | 8.16 GB | 82.7 s | rounding; see below |
-
-The 160×160×128 runs wrote bit-identical CT arrays, lesion and organ masks and
-affines. VQ encode and decode alone were also bit-identical on the 240×240×160
-crop, where slab decoding peaked at 5.57 GB against 12.16 GB for whole-volume
-decoding. On the 440×440×248 grid, a 96-channel GroupNorm group is not a multiple
-of 16,384 values and exceeds 2^24, so whole-volume VQ falls back from the native
-GroupNorm kernel and the two modes differ by floating-point rounding. The FP16
-encoder latents differed by at most 0.0083 (mean magnitude 0.49), and decoding the
-same latent in both modes differed by at most 1.1×10⁻⁴ on the normalized scale.
-Where a latent lies near two codebook entries, that rounding selects a different
-entry: the written CT differed by more than 10 HU in 13,756 of 48.0 million voxels
-outside the lesion (maximum 188 HU, mean 0.08 HU). Inside the 7,614-voxel lesion
-the maximum difference was 5.6 HU, and the lesion and organ masks were identical.

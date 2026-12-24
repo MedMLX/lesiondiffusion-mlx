@@ -7,7 +7,7 @@
 Runs large CT scans within the memory of a 16 GB Mac by default and adds a fast sampling preset.
 
 ### Highlights
-- **Large scans fit by default.** The new default `vq_mode="auto"` decodes in axial slabs whenever the whole volume would exceed the Metal working set. A 440×440×248 abdominal CT now peaks at 8.2 GB instead of 93 GB, and slab decoding no longer writes temporary files to disk.
+- **Large scans fit by default.** The new default `vq_mode="auto"` decodes in axial slabs whenever the whole volume would not fit in GPU memory. A 440×440×248 abdominal CT now peaks at 8.2 GB instead of 93 GB, and slab decoding no longer writes temporary files to disk.
 - **`preset="fast"`.** Samples with DPM-Solver++ in 10 steps per stage (5 with a supplied lesion mask). A generated lesion on a 160×160×128 crop takes about 5 s instead of 52 s with the default 200 steps on an M5 Max. See the [technical notes](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.0/docs/technical.md).
 
 ### Fixes
@@ -17,7 +17,7 @@ Runs large CT scans within the memory of a 16 GB Mac by default and adds a fast 
 - **`vq_mode` defaults to `"auto"`.** Volumes that fit decode whole, as before. Pass `vq_mode="whole"` to keep whole-volume decoding on larger scans.
 - **`lmnet_diffusion_steps` needs a generated mask.** Passing it with `lesion_mask_path` raises `InvalidInputError`, since LMNet does not run.
 - **`schema_version` removed.** `generation_spec` and `output_validation` no longer include it.
-- Requires [`medmlx-core` 0.3.8](https://github.com/MedMLX/medmlx/releases/tag/core-v0.3.8). MLX is now allowed up to 0.33 (exclusive).
+- Requires [`medmlx-core` 0.3.8](https://github.com/MedMLX/medmlx/releases/tag/core-v0.3.8). Works with any MLX 0.32 release from 0.32.5 instead of only 0.32.5.
 
 ## 0.4.1
 

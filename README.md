@@ -16,7 +16,7 @@ Add synthetic lesions to CT scans and control their location, size and appearanc
 
 <sub>Source CT from [KiTS23](https://kits-challenge.org/kits23/), CC BY-NC-SA 4.0, and [LUNA16](https://zenodo.org/records/3723295), CC BY 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/lesiondiffusion-mlx/) · [Weights](https://huggingface.co/MedMLX/lesiondiffusion-mlx) · [Original model](https://github.com/HengruiTianSJTU/LesionDiffusion)
+[Model guide](https://medmlx.org/models/lesiondiffusion-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/lesiondiffusion-mlx) · [Original model](https://github.com/HengruiTianSJTU/LesionDiffusion)
 
 </div>
 
@@ -196,18 +196,12 @@ MLX and Torch random streams differ, so a seed repeats results only within MLX.
 
 ## Use with MedMLX
 
-Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `lesiondiffusion` from an MCP client. Weights download on first use.
+Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `lesiondiffusion` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[generate,mcp]"
-MEDMLX="$(uv tool dir --bin --color never)/medmlx"
-mkdir -p "$HOME/medmlx-work"
-claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
+uv tool install --python 3.13 "medmlx[all,mcp]"
+medmlx describe lesiondiffusion
 ```
-
-For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"`. Other MCP clients take the same command and arguments. The same install provides the `medmlx` CLI, for example `medmlx describe lesiondiffusion`.
-
-> **For AI agents:** prefer the MedMLX MCP tools (`list_models`, `describe_model`, `model_readiness`, `run_model`, `get_job`) over writing Python against this package.
 
 ## License
 
