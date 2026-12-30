@@ -99,34 +99,30 @@ def test_unet_reference(name: str, mx: MlxRuntime) -> None:
     assert_numerical(result, fixture["output"])
 
 
-@pytest.mark.parametrize("name", ["unet_mask", "unet_inpainting"])
+@pytest.mark.parametrize("dtype", ["float32", "float16"])
 def test_chunked_source_attention_is_bitwise_whole(
-    name: str, mx: MlxRuntime, monkeypatch: pytest.MonkeyPatch
+    dtype: str, mx: MlxRuntime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Query-row chunking of explicit attention must not change any output bit.
 
-    The guarantee rests on MLX's GEMM dispatch (no split-K or GEMV for the chunked
-    products), so an MLX upgrade can break it. The fixtures cover FP32 (LMNet) and
-    FP16 (LINet) arithmetic; a 4 KiB budget splits their 64-token layers into chunks.
+    The guarantee rests on MLX's GEMM dispatch, so an MLX upgrade can break it. LMNet
+    runs FP32 and LINet FP16. The 1,056 tokens split into the smallest allowed chunks,
+    which are the likeliest to reach another kernel.
     """
     from lesiondiffusion_mlx import mlx_model
 
-    fixture = reference(name)
-    config_data = json.loads(fixture["config"].item())
-    for key in ("attention_resolutions", "channel_mult"):
-        config_data[key] = tuple(config_data[key])
-    config = UnetConfig(**config_data)
-    weights = unet_weights(
-        int(fixture["weight_seed"]),
-        cast("ArrayFactory[Array, Dtype]", mx),
-        getattr(mx, fixture["dtype"].item()),
-        skip_context=config.skip_context,
+    rng = np.random.default_rng(7)
+    q, k, v = (
+        mx.array(rng.standard_normal((2, 8, 1056, 32), dtype=np.float32)).astype(
+            getattr(mx, dtype)
+        )
+        for _ in range(3)
     )
-    model = LdmUnet(weights, mx, config)
-    inputs = [mx.array(fixture[key]) for key in ("x", "timesteps", "context")]
-    whole = cast(HostArray, np.array(model(*inputs)))
+    model = LdmUnet({}, mx, UnetConfig(32, 1, (1, 2)))
+    attention = model._explicit_attention  # pyright: ignore[reportPrivateUsage]
+    whole = cast(HostArray, np.array(attention(q, k, v, 32**-0.5)))
     monkeypatch.setattr(mlx_model, "_SIMILARITY_CHUNK_BYTES", 4096)
-    assert_bits(model(*inputs), whole)
+    assert_bits(attention(q, k, v, 32**-0.5), whole)
 
 
 @pytest.mark.parametrize("name", ["silu", "softmax"])
