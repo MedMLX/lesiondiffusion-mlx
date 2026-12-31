@@ -94,7 +94,7 @@ downloads them ahead of time. To use your own copy, pass a folder containing
 | `inference_mode` | `"conditioned"` (default) or `"source"`; see below |
 | `output_region` | `"full"` (default), `"box"` or `"lesion"`; see below |
 | `weights_path` | Optional folder containing `model.safetensors` and `tokenizer.json` |
-| `overwrite` | `False` by default; existing outputs are never replaced |
+| `overwrite` | Defaults to `False`. Set `overwrite=True` to replace existing outputs in `output_dir`. |
 
 For repeated seeds or phenotype controls on one supplied lesion outline, load the
 model once. Its `run` takes the arguments of `run` except `weights_path`, `bbox_size_mm`,
