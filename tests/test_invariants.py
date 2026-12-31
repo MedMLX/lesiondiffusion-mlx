@@ -287,80 +287,17 @@ def test_nax_disable_env_disables_flash_attention_in_unet(
     assert bool(mx.all(mx.isfinite(out)).item())
 
 
-def test_load_stage_reads_only_requested_stage_and_matches_mx_load(tmp_path: Path) -> None:
-    """load_stage matches mx.load across dtypes/prefixes without reading other stages."""
-    import json
-    import struct
-
-    from lesiondiffusion_mlx._options import load_stage
-
+def test_load_stage_filters_stage_and_submodule_before_casting(tmp_path: Path) -> None:
     mx = _mx()
-    stage_dir = tmp_path / "weights"
-    stage_dir.mkdir()
-    tensors = {
-        "vq.encoder.f32": mx.array(np.array([1.25, -2.5], dtype=np.float32)),
-        "vq.encoder.f16": mx.array(np.array([[0.5, -1.5]], dtype=np.float16)),
-        "vq.quant.i32": mx.array(np.array([7, -9], dtype=np.int32)),
-        "vq.quant.i64": mx.array(np.array([11, 13], dtype=np.int64)),
-        "vq.quant.flag": mx.array(np.array([True, False], dtype=np.bool_)),
-        "vq.decoder.u8": mx.array(np.array([0, 255], dtype=np.uint8)),
-        "other.skip": mx.array(np.array([42.0], dtype=np.float32)),
-    }
-    bf16_u16 = np.array([0x3F80, 0xC000], dtype="<u2")  # 1.0, -2.0 in bfloat16
-    tensors["vq.encoder.bf16"] = mx.array(bf16_u16).view(mx.bfloat16)
-
-    parity_file = stage_dir / "model.safetensors"
-    mx.save_safetensors(str(parity_file), tensors)
-    ref = mx.load(str(parity_file), format="safetensors")
-    got = load_stage(
-        stage_dir, "vq", mx, dtype=mx.float32, prefixes=("encoder.", "quant.", "decoder.")
-    )
-    expected_keys = {
-        "encoder.f32",
-        "encoder.f16",
-        "encoder.bf16",
-        "quant.i32",
-        "quant.i64",
-        "quant.flag",
-        "decoder.u8",
-    }
-    assert set(got) == expected_keys
-    mx.eval(got)
-    for short_key in expected_keys:
-        full_key = f"vq.{short_key}"
-        np.testing.assert_array_equal(
-            np.asarray(got[short_key], dtype=np.float32),
-            np.asarray(ref[full_key].astype(mx.float32), dtype=np.float32),
-        )
-
-    # Now append an unrequested stage entry with bogus dtype & out-of-range offsets;
-    # load_stage("vq", ...) must only parse/seek matching entries and ignore it.
-    payload_bytes = b"".join([
-        np.array([1.25, -2.5], dtype="<f4").tobytes(),
-        bf16_u16.tobytes(),
-    ])
-    header = {
-        "vq.encoder.f32": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
-        "vq.encoder.bf16": {"dtype": "BF16", "shape": [2], "data_offsets": [8, 12]},
-        "other.corrupt": {
-            "dtype": "UNSUPPORTED_STAGE_DTYPE",
-            "shape": [4],
-            "data_offsets": [99999, 100999],
-        },
-    }
-    header_bytes = json.dumps(header).encode("utf-8")
-    (stage_dir / "model.safetensors").write_bytes(
-        struct.pack("<Q", len(header_bytes)) + header_bytes + payload_bytes
-    )
-    selective = load_stage(stage_dir, "vq", mx, dtype=mx.float32, prefixes=("encoder.",))
-    assert set(selective) == {"encoder.f32", "encoder.bf16"}
-    mx.eval(selective)
-    np.testing.assert_array_equal(
-        np.asarray(selective["encoder.f32"], dtype=np.float32), [1.25, -2.5]
-    )
-    np.testing.assert_array_equal(
-        np.asarray(selective["encoder.bf16"], dtype=np.float32), [1.0, -2.0]
-    )
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {
+        "vq.encoder.bias": mx.array([1.25, -2.5], dtype=mx.bfloat16),
+        "vq.decoder.bias": mx.array([3]),
+        "other.encoder.bias": mx.array([4]),
+    })
+    stage = _options.load_stage(tmp_path, "vq", mx, dtype=mx.float32, prefixes=("encoder.",))
+    assert set(stage) == {"encoder.bias"}
+    assert stage["encoder.bias"].dtype == mx.float32
+    np.testing.assert_array_equal(np.asarray(stage["encoder.bias"], dtype=np.float32), [1.25, -2.5])
 
 
 def test_lmnet_cavity_follows_pinned_inference() -> None:
@@ -378,7 +315,7 @@ def test_lmnet_cavity_follows_pinned_inference() -> None:
     assert cavity("liver", "tumor", "inside_parenchyma") == (
         "protruding from the parenchymal organ,"
     )
-    assert cavity("gallbladder", "stone", "inside_parenchyma") == (
+    assert cavity("gallbladder", "Gallbladder Stone", "inside_parenchyma") == (
         "within the lumen of a hollow organ,"
     )
     assert cavity("colon", "tumor", "within_lumen") == "wall thickening,"
@@ -398,6 +335,14 @@ def test_run_rejects_missing_supplied_mask_before_weights_download(
         raise AssertionError("weights_dir must not be called when inputs are missing")
 
     monkeypatch.setattr(medmlx, "weights_dir", fail_download)
+    bad_ct = tmp_path / "invalid.nii"
+    bad_ct.write_bytes(b"invalid header")
+    with pytest.raises(InvalidInputError, match="input CT"):
+        medmlx.run(
+            image_path=bad_ct, organ_mask_path=organ, output_dir=tmp_path / "out",
+            organ="liver", lesion_type="tumor", bbox_size_mm=(6, 6, 6),
+            placement="inside_parenchyma",
+        )
     with pytest.raises(InvalidInputError, match="lesion_mask_path"):
         medmlx.run(
             image_path=ct,

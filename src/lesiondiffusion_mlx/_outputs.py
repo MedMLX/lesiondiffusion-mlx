@@ -51,15 +51,15 @@ def _save_like_reference(
     write_like(destination, cropped, reference, dtype=dtype)
 
 
-def output_paths(output: Path, output_region: str = DEFAULT_OUTPUT_REGION) -> dict[str, Path]:
+def output_filenames(output_region: str) -> dict[str, str]:
     """Map each output role to its file; ``box`` and ``lesion`` add ``raw_image``."""
     paths = {
-        "image": output / SYNTHETIC_CT,
-        "mask": output / LESION_MASK,
-        "organ_mask": output / ORGAN_MASK,
+        "image": SYNTHETIC_CT,
+        "mask": LESION_MASK,
+        "organ_mask": ORGAN_MASK,
     }
     if output_region in {"box", "lesion"}:
-        paths["raw_image"] = output / RAW_SYNTHETIC_CT
+        paths["raw_image"] = RAW_SYNTHETIC_CT
     return paths
 
 

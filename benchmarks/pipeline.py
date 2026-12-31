@@ -26,39 +26,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
 
-
-def source_patch(root: Path) -> str:
-    """Capture tracked edits and untracked development code relative to HEAD."""
-    patch = subprocess.check_output(["git", "diff", "--binary", "HEAD"], cwd=root, text=True)
-    untracked = subprocess.check_output(
-        [
-            "git",
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            "src",
-            "benchmarks",
-            "tests",
-        ],
-        cwd=root,
-        text=True,
-    )
-    for name in untracked.split("\0"):
-        if not name:
-            continue
-        difference = subprocess.run(
-            ["git", "diff", "--binary", "--no-index", "--", "/dev/null", name],
-            cwd=root,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if difference.returncode not in (0, 1):
-            difference.check_returncode()
-        patch += difference.stdout
-    return patch
+    from lesiondiffusion_mlx import medmlx
 
 
 def runtime_diagnostics(
@@ -122,13 +90,13 @@ class Arguments(argparse.Namespace):
     steps: int
     lmnet_steps: int | None
     linet_steps: int | None
-    sampler: str
-    decoder_mode: str
-    vq_mode: str
+    sampler: medmlx.Sampler
+    decoder_mode: medmlx.DecoderMode
+    vq_mode: medmlx.VqMode
     bbox_size_mm: list[float] | None
     seed: int
-    output_region: str
-    inference_mode: str
+    output_region: medmlx.OutputRegion
+    inference_mode: medmlx.InferenceMode
     center: list[int] | None
     capture_components: bool
     execution: str
@@ -178,11 +146,9 @@ def main() -> None:
     revision = subprocess.check_output(
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
     ).strip()
-    (args.output / "source.patch").write_text(source_patch(root))
     report: dict[str, object] = {
         "created_at": datetime.now(UTC).isoformat(),
         "revision": revision,
-        "patch": "source.patch",
         "lockfile": "uv.lock",
         "command": sys.argv,
         "python": sys.version,

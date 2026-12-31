@@ -354,7 +354,7 @@ addition.
   position-by-codebook distance matrix. It preserves dtype rounding and the
   source's `z + (selected - z)` expression and caches codebook norms per
   codebook array. Other configurations use chunked lookup.
-- **Weight loading:** MLX 0.32.4 reads the safetensors header and loads tensors
+- **Weight loading:** `mx.load` reads the safetensors header and loads tensors
   lazily, so filtering stages before evaluation skips unrelated weights.
 
 ## Upstream comparison

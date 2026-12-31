@@ -13,7 +13,6 @@ required-markers = [
 
 [manifest]
 constraints = [
-    { name = "certifi", specifier = ">=2026.10.19" },
     { name = "filelock", specifier = ">=4.3.0" },
     { name = "setuptools", specifier = ">=84.1.0" },
 ]

@@ -79,8 +79,8 @@ downloads them ahead of time. To use your own copy, pass a folder containing
 | `organ_mask_path` | Binary organ mask (background 0, organ 1) on the CT grid |
 | `output_dir` | Directory for the outputs; created if missing |
 | `organ` | A key of `lesiondiffusion_mlx.medmlx.SOURCE_ORGAN_LABELS`, such as `liver` |
-| `lesion_type` | Free text such as `"tumor"` |
-| `bbox_size_mm` | Lesion box extent (X, Y, Z) in mm; required unless `lesion_mask_path` is given |
+| `lesion_type` | Output label such as `"tumor"`. Set appearance with the phenotype fields below |
+| `bbox_size_mm` | Box extent (X, Y, Z) in mm, required unless you supply `lesion_mask_path`. Odd voxel counts round down to even on the 1 mm grid |
 | `placement` | `inside_parenchyma`, `protruding_from_parenchyma`, `within_lumen` or `wall_thickening` |
 | `lesion_mask_path` | Optional lesion shape (background 0, lesion 1) to inpaint instead of generating one |
 | `anatomy_mask_path` | Optional 104-label surrounding-organ map that conditions mask generation |
@@ -114,9 +114,10 @@ with load_model() as model:
         )
 ```
 
-The CT, masks, weights, organ, inference mode, decoder mode, VQ mode and output
-region stay fixed after the first draw; each draw builds fresh text conditioning
-and sampler state.
+The model reuses geometry, the encoded CT and any reconstruction for consecutive
+draws with the same CT, masks, weights, organ, execution modes and output region.
+Changing any of these starts a fresh preparation. Each draw reloads LINet, its
+text encoder when used, and the decoder.
 
 To choose among lesion shapes before inpainting, `draw_lesion_masks` samples one
 mask per seed in a fixed box and writes nothing. It takes the arguments of `run`
@@ -152,6 +153,18 @@ masks = draw_lesion_masks(
 `adjacent_relationship` and `specific_features` default to the upstream wording
 (irregular, hypodense, heterogeneous, non-contrast CT, ill-defined margin). They
 condition the generator but do not guarantee a particular HU contrast or appearance.
+In source mode, density and density variation have no effect. With a supplied
+lesion mask, source mode ignores all phenotype text and placement.
+
+LMNet chooses its cavity phrase from the organ and whether the label contains
+`stone` (case insensitive). It uses the same size check for all other labels.
+After two attempts, LMNet keeps a nonempty mask even if it misses the size
+threshold (more than 50 voxels for stones or 400 otherwise). Check
+`details["stages"]["lmnet"]["qc_passed"]` before using the mask.
+
+For `inside_parenchyma`, automatic placement falls back to an organ voxel
+if no center fits the full box. Check `details["generation_spec"]["placement_fits"]`
+to see whether the box lies entirely inside the organ.
 
 ### Limits
 
