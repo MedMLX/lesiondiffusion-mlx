@@ -39,6 +39,9 @@ give the precision of each network in these measurements.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -211,9 +214,22 @@ MLX and Torch random streams differ, so a seed repeats results only within MLX.
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `lesiondiffusion` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `generate` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[generate,mcp]>=0.17.0"
+medmlx doctor lesiondiffusion
 medmlx describe lesiondiffusion
+```
+
+Review `outputs/cli-lesion/lesion_mask.nii.gz` alongside `outputs/cli-lesion/synthetic_ct.nii.gz`.
+
+```sh
+medmlx run lesiondiffusion image_path=ct_1mm_ras.nii.gz \
+  organ_mask_path=liver_mask.nii.gz organ=liver lesion_type=tumor \
+  'bbox_size_mm:=[30,30,20]' placement=inside_parenchyma output_region=lesion \
+  output_dir=outputs/cli-lesion
 ```
 
 ## License
