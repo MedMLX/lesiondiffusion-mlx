@@ -107,7 +107,7 @@ temporary files, and never builds a full-resolution 96-channel feature map.
   upsampling or a completed residual block when it fits within 1 GiB and one
   sixteenth of the remaining MLX memory budget.
 - GroupNorm statistics accumulate over the streamed planes in the same
-  16,384-value chunks, shifts and merge order as the medmlx-core native
+  16,384-value chunks, centering and merge order as the medmlx-core native
   GroupNorm kernel. Each statistic matches the whole-volume value exactly
   when whole-volume VQ uses that kernel.
 - The padded grid must hold fewer than 715,827,883 voxels.

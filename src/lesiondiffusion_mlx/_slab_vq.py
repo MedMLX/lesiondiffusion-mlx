@@ -10,8 +10,9 @@ are kept. Half-resolution layers run unchanged on whole arrays.
 
 GroupNorm still uses every spatial position of its group. Before a normalized
 layer runs, one pass over the slabs recomputes its input and reduces it into the
-same per-chunk FP32 partial sums as ``medmlx_core.group_norm.group_norm_affine``,
-in the same order, so the folded affine is bit-identical to the whole-volume one.
+same per-chunk FP32 means and squared deviations as
+``medmlx_core.group_norm.group_norm_affine``, in the same order, so the folded affine
+is bit-identical to the whole-volume one.
 A decoder with five full-resolution GroupNorms makes six slab passes. When
 memory permits, the next pass starts with one saved slab from the last
 completed residual block or upsampling layer.
@@ -29,7 +30,7 @@ from medmlx_core.errors import InvalidInputError
 from medmlx_core.group_norm import (
     GROUP_NORM_CHUNK,
     GROUP_NORM_THREADS,
-    group_norm_affine_from_partials,
+    group_norm_affine_from_moments,
 )
 from medmlx_core.nax_conv import nax_conv3d
 
@@ -58,27 +59,47 @@ def require_slab_capacity(shape: tuple[int, ...]) -> None:
 
 
 # Each threadgroup reduces one chunk of one (group, chunk) job exactly as
-# medmlx_core's partial kernel does, but reads the group's values from a depth tile
+# medmlx_core's group_norm_moments does: one pass for the chunk mean, then one for the
+# mean and squared deviations about it. It reads the group's values from a depth tile
 # of the layer input or, for the first values of a channel, from its saved head.
-_PARTIAL = r"""
+_MOMENTS = r"""
 const uint SIZE = dims[0], S = dims[1], TILE_OFF = dims[2], TILE_N = dims[3];
 const uint HEAD = dims[4], GW = dims[5];
 const uint job = threadgroup_position_in_grid.x;
 const uint g = jobs[job * 2], chunk = jobs[job * 2 + 1];
 const uint tid = thread_position_in_threadgroup.x;
-const float shift = float(head[ulong(g * GW) * HEAD]);
 const uint start = chunk * CHUNK, stop = min(start + CHUNK, SIZE);
-float s = 0.0f, ss = 0.0f;
-for (uint i = start + tid * 4; i < stop; i += TG * 4) {
+const float n = float(stop - start);
+auto load = [&](uint i) -> float4 {
   const uint c = g * GW + i / S, v = i % S;
   const device T* p = (v >= TILE_OFF && v - TILE_OFF + 4 <= TILE_N)
       ? tile + ulong(c) * TILE_N + (v - TILE_OFF)
       : head + ulong(c) * HEAD + v;
-  const float4 v4 = float4(float(p[0]), float(p[1]), float(p[2]), float(p[3])) - shift;
-  s += v4.x + v4.y + v4.z + v4.w;
-  ss = fma(v4.x, v4.x, fma(v4.y, v4.y, fma(v4.z, v4.z, fma(v4.w, v4.w, ss))));
-}
+  return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+};
 threadgroup float reduced[2][TG / 32];
+threadgroup float center;
+float s = 0.0f, ss = 0.0f;
+for (uint i = start + tid * 4; i < stop; i += TG * 4) {
+  const float4 v = load(i);
+  s += v.x + v.y + v.z + v.w;
+}
+s = simd_sum(s);
+if (thread_index_in_simdgroup == 0) reduced[0][simdgroup_index_in_threadgroup] = s;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+if (tid == 0) {
+  float a = 0.0f;
+  for (uint i = 0; i < TG / 32; i++) a += reduced[0][i];
+  center = a / n;
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+const float middle = center;
+s = 0.0f;
+for (uint i = start + tid * 4; i < stop; i += TG * 4) {
+  const float4 v = load(i) - middle;
+  s += v.x + v.y + v.z + v.w;
+  ss = fma(v.x, v.x, fma(v.y, v.y, fma(v.z, v.z, fma(v.w, v.w, ss))));
+}
 s = simd_sum(s);
 ss = simd_sum(ss);
 if (thread_index_in_simdgroup == 0) {
@@ -89,53 +110,51 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 if (tid == 0) {
   float a = 0.0f, b = 0.0f;
   for (uint i = 0; i < TG / 32; i++) { a += reduced[0][i]; b += reduced[1][i]; }
-  partials[job * 2] = a;
-  partials[job * 2 + 1] = b;
+  moments[job * 2] = middle + a / n;
+  moments[job * 2 + 1] = max(b - a * (a / n), 0.0f);
 }
 """
 
 @lru_cache(maxsize=1)
-def _partial_kernel(mx: MlxRuntime) -> MetalKernel:
+def _moments_kernel(mx: MlxRuntime) -> MetalKernel:
     return mx.fast.metal_kernel(
-        name="lesion_vq_slab_group_partial",
+        name="lesion_vq_slab_group_moments",
         input_names=["tile", "head", "jobs", "dims"],
-        output_names=["partials"],
-        source=_PARTIAL,
+        output_names=["moments"],
+        source=_MOMENTS,
     )
 
 
-def large_partials_affine(
-    head: Array,
-    partials: Array,
+def large_moments_affine(
+    moments: Array,
     weight: Array,
     bias: Array,
     *,
     channels: int,
     size: int,
-    head_size: int,
     eps: float,
     mx: MlxRuntime,
 ) -> Array:
-    """Merge chunk partials with float64 count weights when ``size > 2**24`` and unaligned."""
+    """Merge chunk moments with float64 count weights when ``size > 2**24`` and unaligned.
+
+    ``moments`` holds each chunk's FP32 mean and sum of squared deviations.
+    """
     chunks = -(-size // GROUP_NORM_CHUNK)
     width = channels // _GROUPS
     n_chunk = GROUP_NORM_CHUNK
     n_prefix = (chunks - 1) * n_chunk
     n_last = size - n_prefix
-    grouped = mx.reshape(partials, (_GROUPS, chunks, 2))
-    s_pre, ss_pre = grouped[:, :-1, 0], grouped[:, :-1, 1]
-    mean_pre_chunks = s_pre * float(1.0 / n_chunk)
-    mean_pre = mx.mean(mean_pre_chunks, axis=1)
-    m2_pre = mx.sum(mx.maximum(ss_pre - s_pre * mean_pre_chunks, 0.0), axis=1) + float(
-        n_chunk
-    ) * mx.sum(mx.square(mean_pre_chunks - mean_pre[:, None]), axis=1)
-    s_last, ss_last = grouped[:, -1, 0], grouped[:, -1, 1]
-    mean_last = s_last * float(1.0 / n_last)
-    m2_last = mx.maximum(ss_last - s_last * mean_last, 0.0)
-    delta = mean_last - mean_pre
-    anchor = mx.reshape(head, (_GROUPS, width, head_size))[:, 0, 0].astype(mx.float32)
-    mean = mean_pre + float(n_last / size) * delta + anchor
-    m2 = m2_pre + m2_last + float((n_prefix * n_last) / size) * (delta * delta)
+    grouped = mx.reshape(moments, (_GROUPS, chunks, 2))
+    # Means about the first chunk's keep FP32 precision when the group mean is large.
+    reference = grouped[:, 0, 0]
+    means, squares = grouped[:, :, 0] - reference[:, None], grouped[:, :, 1]
+    mean_pre = mx.mean(means[:, :-1], axis=1)
+    m2_pre = mx.sum(squares[:, :-1], axis=1) + float(n_chunk) * mx.sum(
+        mx.square(means[:, :-1] - mean_pre[:, None]), axis=1
+    )
+    delta = means[:, -1] - mean_pre
+    mean = mean_pre + float(n_last / size) * delta + reference
+    m2 = m2_pre + squares[:, -1] + float((n_prefix * n_last) / size) * (delta * delta)
     rstd = mx.rsqrt(m2 * float(1.0 / size) + float(eps))
     rstd_c = mx.reshape(mx.broadcast_to(rstd[:, None], (_GROUPS, width)), (channels,))
     mean_c = mx.reshape(mx.broadcast_to(mean[:, None], (_GROUPS, width)), (channels,))
@@ -499,9 +518,9 @@ class _SlabLayers:
                 )
 
     def _affine(self, x: _Node, key: str, eps: float, *, checkpoint: bool) -> Array:
-        """Reduce ``x`` slab by slab into the native kernel's per-chunk partials."""
+        """Reduce ``x`` slab by slab into the native kernel's per-chunk moments."""
         mx = self.mx
-        partial_kernel = _partial_kernel(mx)
+        moments_kernel = _moments_kernel(mx)
         depth, plane = self.grid(x)
         spatial = depth * plane
         channels = int(self.model.weights[key + ".weight"].shape[0])
@@ -549,7 +568,7 @@ class _SlabLayers:
                 dims = [
                     size, spatial, first * plane, int(tile.shape[2]) * plane, head_size, width,
                 ]
-                part = partial_kernel(
+                part = moments_kernel(
                     inputs=[tile, head, mx.array(pairs), mx.array(dims, dtype=mx.uint32)],
                     template=[
                         ("T", tile.dtype),
@@ -570,34 +589,24 @@ class _SlabLayers:
         if head is None or not np.array_equal(np.sort(ids), np.arange(_GROUPS * chunks)):
             raise InvalidInputError("LesionDiffusion slab VQ statistics missed a chunk")
         order = mx.array(np.argsort(ids, kind="stable").astype(np.uint32))
-        partials = mx.reshape(mx.reshape(mx.concatenate(parts), (-1, 2))[order], (-1,))
+        moments = mx.reshape(mx.reshape(mx.concatenate(parts), (-1, 2))[order], (-1,))
         weight = self.model.weights[key + ".weight"]
         bias = self.model.weights[key + ".bias"]
         if size <= 2**24 or size % GROUP_NORM_CHUNK == 0:
-            affine = group_norm_affine_from_partials(
-                head,
-                partials,
+            affine = group_norm_affine_from_moments(
+                moments,
                 weight,
                 bias,
                 batch=1,
                 groups=_GROUPS,
                 channels=channels,
                 size=size,
-                anchor_channel_stride=head_size,
                 eps=eps,
                 mx=mx,
             )
         else:
-            affine = large_partials_affine(
-                head,
-                partials,
-                weight,
-                bias,
-                channels=channels,
-                size=size,
-                head_size=head_size,
-                eps=eps,
-                mx=mx,
+            affine = large_moments_affine(
+                moments, weight, bias, channels=channels, size=size, eps=eps, mx=mx
             )
         mx.eval(affine)
         return affine
