@@ -38,19 +38,10 @@ from lesiondiffusion_mlx._geometry import (
     require_linet_coverage,
 )
 from lesiondiffusion_mlx._geometry import (
-    bbox_mask as bbox_mask,
-)
-from lesiondiffusion_mlx._geometry import (
     prepare_geometry as _prepare_geometry_impl,
-)
-from lesiondiffusion_mlx._geometry import (
-    resolve_bbox_center as resolve_bbox_center,
 )
 from lesiondiffusion_mlx._options import (
     DECODER_REACH_VOXELS as DECODER_REACH_VOXELS,
-)
-from lesiondiffusion_mlx._options import (
-    DEFAULT_DIFFUSION_STEPS as DEFAULT_DIFFUSION_STEPS,
 )
 from lesiondiffusion_mlx._options import (
     DEFAULT_INFERENCE_MODE,
@@ -86,9 +77,6 @@ from lesiondiffusion_mlx._options import (
 )
 from lesiondiffusion_mlx._options import (
     json_safe as _json_safe,
-)
-from lesiondiffusion_mlx._outputs import (
-    apply_lesion_change as apply_lesion_change,
 )
 from lesiondiffusion_mlx._outputs import (
     input_grid as _input_grid,

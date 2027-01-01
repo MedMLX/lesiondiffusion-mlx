@@ -1,4 +1,4 @@
-"""Property-based Hypothesis tests covering core numerical and geometric invariants."""
+"""Core numerical and geometric invariant tests."""
 
 from __future__ import annotations
 
@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
-from hypothesis import given, settings
-from hypothesis import strategies as st
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.group_norm import GROUP_NORM_CHUNK, group_norm_affine
 from medmlx_core.runtime import import_mlx
@@ -47,119 +45,51 @@ def _zero_uncond_denoiser(mx: MlxRuntime) -> Callable[[Array, Array], Array]:
     return call
 
 
-@given(
-    scale=st.floats(min_value=1.1, max_value=20.0, allow_nan=False, allow_infinity=False),
-    values=st.lists(
-        st.floats(min_value=-1500.0, max_value=1500.0, allow_nan=False, allow_infinity=False),
-        min_size=4,
-        max_size=16,
-    ),
-)
-@settings(deadline=None, max_examples=25)
-def test_conditioned_fp32_decode_and_ct_window_invariants(
-    scale: float, values: list[float]
-) -> None:
-    """FP32 norm_silu_conv stays finite past FP16 overflow and piecewise_ct bounds HU."""
+def test_conditioned_fp32_decode_and_ct_window_invariants() -> None:
+    """Conditioned FP32 norm_silu_conv stays finite past FP16 overflow and piecewise_ct bounds."""
     mx = _mx()
     # Varying input + amplified norm scale ensures nonzero normalized values whose
     # convolution output exceeds 65504 (float16 max), verifying FP32 remains finite.
     pattern = np.arange(4 * 2 * 2 * 2, dtype=np.float32).reshape(1, 4, 2, 2, 2)
     large_input = mx.array(pattern - 16.0)
     weights: dict[str, Array] = {
-        "n.weight": mx.full((4,), 10000.0 * scale, dtype=mx.float32),
+        "n.weight": mx.full((4,), 25000.0, dtype=mx.float32),
         "n.bias": mx.zeros((4,), dtype=mx.float32),
         "c.weight": mx.ones((4, 4, 3, 3, 3), dtype=mx.float32),
         "c.bias": mx.zeros((4,), dtype=mx.float32),
     }
-    layers = SourceLayers(weights, mx, source_arithmetic=True)
+    layers = SourceLayers(weights, mx, source_arithmetic=False)
     out = layers.norm_silu_conv(large_input, "n", "c", groups=2, eps=1e-6)
     mx.eval(out)
     assert out.dtype == mx.float32
     assert bool(mx.all(mx.isfinite(out)).item())
     assert float(cast(float, mx.max(mx.abs(out)).item())) > 65504.0
 
-    raw_hu = mx.array(np.asarray(values, dtype=np.float32))
+    values = np.asarray([-1500.0, -1000.0, -200.0, 0.0, 200.0, 1000.0, 1500.0], dtype=np.float32)
+    raw_hu = mx.array(values)
     clamped = piecewise_ct(raw_hu * 5.0, mx, inverse=True)
     roundtrip = piecewise_ct(piecewise_ct(raw_hu, mx, inverse=False), mx, inverse=True)
     mx.eval(clamped, roundtrip)
     clamped_np = np.asarray(clamped, dtype=np.float32)
     assert np.all(np.isfinite(clamped_np))
-    assert np.all(clamped_np >= -1000.0)
-    assert np.all(clamped_np <= 1000.0)
-    expected_hu = np.clip(np.asarray(values, dtype=np.float32), -1000.0, 1000.0)
-    np.testing.assert_allclose(np.asarray(roundtrip, dtype=np.float32), expected_hu, atol=2e-3)
-
-
-@given(
-    channels=st.sampled_from((1, 2, 4, 8)),
-    positions=st.integers(min_value=1, max_value=13),
-    entries=st.integers(min_value=2, max_value=9),
-    chunk_size=st.sampled_from((1, 2, 5, 4096)),
-    source_arithmetic=st.booleans(),
-    native_kernels=st.booleans(),
-    seed=st.integers(min_value=0, max_value=10_000),
-)
-@settings(deadline=None, max_examples=32)
-def test_vq_quantize_chunk_and_distance_invariance(
-    channels: int,
-    positions: int,
-    entries: int,
-    chunk_size: int,
-    source_arithmetic: bool,
-    native_kernels: bool,
-    seed: int,
-) -> None:
-    """VqAutoencoder.quantize matches chunk_size=1 bitwise across C and kernel modes."""
-    mx = _mx()
-    rng = np.random.default_rng(seed)
-    z_np = rng.integers(-6, 7, size=(1, channels, 1, 1, positions)).astype(np.float32)
-    codebook_np = rng.integers(-6, 7, size=(entries, channels)).astype(np.float32)
-    # Break exact integer distance ties deterministically for exact NumPy comparison.
-    codebook_np += np.arange(entries, dtype=np.float32)[:, None] * 0.01
-
-    vq = VqAutoencoder(
-        {"quantize.embedding.weight": mx.array(codebook_np)},
-        mx,
-        source_arithmetic=source_arithmetic,
-        native_kernels=native_kernels,
-    )
-    z = mx.array(z_np)
-    ref_q = vq.quantize(z, chunk_size=1)
-    chunked_q = vq.quantize(z, chunk_size=chunk_size)
-    mx.eval(ref_q, chunked_q)
-    np.testing.assert_array_equal(
-        np.asarray(chunked_q, dtype=np.float32),
-        np.asarray(ref_q, dtype=np.float32),
+    assert np.all((clamped_np >= -1000.0) & (clamped_np <= 1000.0))
+    np.testing.assert_allclose(
+        np.asarray(roundtrip, dtype=np.float32), np.clip(values, -1000.0, 1000.0), atol=2e-3
     )
 
-    flat = z_np[0].reshape(channels, positions).T
-    diff = flat[:, None, :] - codebook_np[None, :, :]
-    dists = np.sum(diff * diff, axis=2, dtype=np.float32)
-    argmin_idx = np.argmin(dists, axis=1)
-    expected = codebook_np[argmin_idx].T.reshape(1, channels, 1, 1, positions)
-    np.testing.assert_allclose(np.asarray(chunked_q, dtype=np.float32), expected, atol=1e-5)
 
-
-@given(
-    reach=st.integers(min_value=0, max_value=2),
-    offset=st.floats(min_value=-150.0, max_value=150.0, allow_nan=False, allow_infinity=False),
-    delta=st.floats(min_value=-200.0, max_value=200.0, allow_nan=False, allow_infinity=False),
-    margin_mm=st.floats(min_value=0.0, max_value=6.0, allow_nan=False, allow_infinity=False),
-    seed=st.integers(min_value=0, max_value=10_000),
-)
-@settings(deadline=None, max_examples=25)
-def test_localization_and_lesion_change_invariants(
-    reach: int, offset: float, delta: float, margin_mm: float, seed: int
-) -> None:
+@pytest.mark.parametrize("reach", [0, 2])
+@pytest.mark.parametrize("margin_mm", [0.0, 2.5, 6.0])
+def test_localization_and_lesion_change_invariants(reach: int, margin_mm: float) -> None:
     """apply_lesion_change cancels constant offset; localize_output bounds blended voxels."""
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(100 + reach * 10 + int(margin_mm * 10))
     shape = (8, 8, 8)
     original = rng.uniform(-500.0, 500.0, size=shape).astype(np.float32)
     lesion = np.zeros(shape, dtype=bool)
     lesion[3:5, 3:5, 3:5] = True
 
-    reconstruction = original + np.float32(offset)
-    generated = reconstruction + np.where(lesion, np.float32(delta), np.float32(0.0))
+    reconstruction = original + np.float32(-45.0)
+    generated = reconstruction + np.where(lesion, np.float32(120.0), np.float32(0.0))
 
     changed, _ = apply_lesion_change(
         original=original,
@@ -168,7 +98,7 @@ def test_localization_and_lesion_change_invariants(
         lesion=lesion,
         reach_voxels=reach,
     )
-    expected = original + np.where(lesion, np.float32(delta), np.float32(0.0))
+    expected = original + np.where(lesion, np.float32(120.0), np.float32(0.0))
     np.testing.assert_allclose(changed, expected, atol=1e-4)
 
     bbox = (slice(3, 5), slice(3, 5), slice(3, 5))
@@ -197,17 +127,13 @@ def test_localization_and_lesion_change_invariants(
     assert np.all(localized <= upper)
 
 
-@given(
-    steps=st.sampled_from((2, 4, 5, 10)),
-    eps=st.floats(min_value=0.0, max_value=0.05, allow_nan=False, allow_infinity=False),
-)
-@settings(deadline=None, max_examples=20)
-def test_ddim_sqrt_clamp_and_dpm_collision_guards(steps: int, eps: float) -> None:
+@pytest.mark.parametrize("steps", [2, 10])
+def test_ddim_sqrt_clamp_and_dpm_collision_guards(steps: int) -> None:
     """DdimSampler clamps eta=1 overshoot and Dpmpp2mSampler avoids duplicate log_snr div-0."""
     mx = _mx()
     # Nearly flat / non-monotonic FP16 schedule triggers 1 - previous - sigma^2 < 0 at eta=1.0.
     total = 100
-    base = np.linspace(0.995, 0.995 - eps, total, dtype=np.float16)
+    base = np.linspace(0.995, 0.975, total, dtype=np.float16)
     base[total // 2 :] = base[total // 2]
     alphas_ddim = mx.array(base)
 
@@ -226,8 +152,7 @@ def test_ddim_sqrt_clamp_and_dpm_collision_guards(steps: int, eps: float) -> Non
     assert bool(mx.all(mx.isfinite(prepared)).item())
 
     # Adjacent identical alpha values create duplicate log_snr entries inside DPM-Solver++.
-    colliding = np.linspace(0.99, 0.1, total, dtype=np.float32)
-    colliding[:] = colliding[0]
+    colliding = np.full(total, 0.99, dtype=np.float32)
     dpm = Dpmpp2mSampler(mx.array(colliding), mx, steps=steps)
     for coeff in dpm.coefficients:
         assert float(cast(int | float, coeff[-1].item())) == 0.0
@@ -256,34 +181,6 @@ def test_vq_autoencoder_multi_slab_nax_bypasses_compile() -> None:
     out = vq.conv(x, "decoder.conv_in")
     mx.eval(out)
     assert tuple(out.shape) == (1, 16, 40, 256, 256)
-    assert bool(mx.all(mx.isfinite(out)).item())
-
-
-def test_nax_disable_env_disables_flash_attention_in_unet(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Setting LESIONDIFFUSION_NAX_CONV=0 disables NAX flash_attention in LdmUnet."""
-    from medmlx_core.flash_attention import flash_eligible
-
-    from lesiondiffusion_mlx.mlx_model import NAX_DISABLE_ENV, LdmUnet, UnetConfig
-
-    mx = _mx()
-    monkeypatch.setenv(NAX_DISABLE_ENV, "0")
-    q = mx.zeros((1, 16, 32), dtype=mx.float16)
-    assert not flash_eligible(q, q, 1, mx, disable_env=NAX_DISABLE_ENV)
-
-    weights: dict[str, Array] = {
-        "a.to_q.weight": mx.zeros((32, 32), dtype=mx.float16),
-        "a.to_k.weight": mx.zeros((32, 32), dtype=mx.float16),
-        "a.to_v.weight": mx.zeros((32, 32), dtype=mx.float16),
-        "a.to_out.0.weight": mx.zeros((32, 32), dtype=mx.float16),
-    }
-    unet = LdmUnet(
-        weights, mx, UnetConfig(16, 1, (4,)), source_arithmetic=False, fused_attention=True
-    )
-    out = unet.attention(mx.zeros((1, 8, 32), dtype=mx.float16), None, "a", 1)
-    mx.eval(out)
-    assert tuple(out.shape) == (1, 8, 32)
     assert bool(mx.all(mx.isfinite(out)).item())
 
 

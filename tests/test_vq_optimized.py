@@ -137,3 +137,34 @@ def test_replacing_codebook_updates_cached_norms(mx: MlxRuntime) -> None:
     np.testing.assert_array_equal(
         np.array(actual, dtype=np.float32).reshape(4), np.array([1, 0, 0, 0], np.float32)
     )
+
+
+@pytest.mark.parametrize("channels", [1, 2, 8])
+@pytest.mark.parametrize("native_kernels", [True, False], ids=["native", "chunked"])
+def test_vq_general_channel_quantize_matches_chunked_and_numpy(
+    channels: int, native_kernels: bool, mx: MlxRuntime
+) -> None:
+    """Non-4-channel codebooks match exact L2 nearest-neighbor across kernel and chunk modes."""
+    rng = np.random.default_rng(70 + channels)
+    z_np = rng.integers(-6, 7, size=(1, channels, 1, 1, 11)).astype(np.float32)
+    codebook_np = (
+        rng.integers(-6, 7, size=(7, channels)).astype(np.float32)
+        + np.arange(7, dtype=np.float32)[:, None] * 0.01
+    )
+    vq = VqAutoencoder(
+        {"quantize.embedding.weight": mx.array(codebook_np)},
+        mx,
+        source_arithmetic=False,
+        native_kernels=native_kernels,
+    )
+    z = mx.array(z_np)
+    ref_q = vq.quantize(z, chunk_size=1)
+    chunked_q = vq.quantize(z, chunk_size=5)
+    mx.eval(ref_q, chunked_q)
+    np.testing.assert_array_equal(
+        np.asarray(chunked_q, dtype=np.float32), np.asarray(ref_q, dtype=np.float32)
+    )
+    flat = z_np[0].reshape(channels, 11).T
+    dists = np.sum((flat[:, None, :] - codebook_np[None, :, :]) ** 2, axis=2, dtype=np.float32)
+    expected = codebook_np[np.argmin(dists, axis=1)].T.reshape(1, channels, 1, 1, 11)
+    np.testing.assert_allclose(np.asarray(chunked_q, dtype=np.float32), expected, atol=1e-5)

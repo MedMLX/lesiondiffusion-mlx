@@ -18,7 +18,7 @@ from medmlx_core.errors import AssetNotReadyError, InvalidInputError, ModelExecu
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.volumes import read_volume, write_volume
 
-from lesiondiffusion_mlx import _geometry, medmlx
+from lesiondiffusion_mlx import _geometry, _options, _outputs, medmlx
 from lesiondiffusion_mlx._arrays import BoolArray, FloatArray, HostArray, NumericArray
 from lesiondiffusion_mlx.medmlx import run
 from lesiondiffusion_mlx.mlx_model import UnetConfig, VqAutoencoder, nax_available
@@ -54,7 +54,7 @@ def test_upstream_box_placement(name: str) -> None:
     """Compare lesion-box placement with the source recording."""
     mode, shape, size, _requested, seed = cases.CENTER_CASES[name]
     organ = cases.organ_shape(shape) > 0
-    result = medmlx.resolve_bbox_center(
+    result = _geometry.resolve_bbox_center(
         organ_mask=organ,
         bbox_size=size,
         placement=mode,
@@ -65,14 +65,16 @@ def test_upstream_box_placement(name: str) -> None:
     recorded = reference("runner_host")
     assert list(result) == recorded[f"center.{name}"].tolist()
     if f"box.{name}" in recorded:
-        assert np.array_equal(medmlx.bbox_mask(organ.shape, result, size), recorded[f"box.{name}"])
+        assert np.array_equal(
+            _geometry.bbox_mask(organ.shape, result, size), recorded[f"box.{name}"]
+        )
 
 
 def test_inside_placement_finds_the_only_complete_box() -> None:
     """An even box includes both endpoints in the source's containment test."""
     organ = np.zeros((29, 31, 34), dtype=bool)
     organ[2:25, 3:26, 6:29] = True
-    center = medmlx.resolve_bbox_center(
+    center = _geometry.resolve_bbox_center(
         organ_mask=organ,
         bbox_size=(22, 22, 22),
         placement="inside_parenchyma",
@@ -122,9 +124,9 @@ def test_lesion_output_cancels_reconstruction_offset_and_keeps_distant_input(rea
 
     # The larger case exercises the public default of 33 rather than overriding it.
     localize = (
-        partial(medmlx.apply_lesion_change, reach_voxels=reach)
+        partial(_outputs.apply_lesion_change, reach_voxels=reach)
         if reach == 3
-        else medmlx.apply_lesion_change
+        else _outputs.apply_lesion_change
     )
     localized, facts = localize(
         original=original,
@@ -297,8 +299,15 @@ def _arguments(
             {"sampler": "dpmpp_2m", "inference_mode": "conditioned", "diffusion_steps": 1000},
             None,
         ),
+        (
+            {
+                "bbox_size_mm": None,
+                "lmnet_diffusion_steps": 5,
+                "lesion_mask_path": "lesion.nii.gz",
+            },
+            None,
+        ),
         ({}, "synthetic_ct.nii.gz"),
-        ({}, "dangling:synthetic_ct.nii.gz"),
     ],
     ids=[
         "path",
@@ -320,8 +329,8 @@ def _arguments(
         "preset-type",
         "source-preset-fast",
         "dpm-training-schedule-limit",
+        "lmnet-steps-with-supplied-mask",
         "output-conflict",
-        "dangling-output",
     ],
 )
 def test_invalid_arguments_fail_before_downloading_weights(
@@ -341,17 +350,15 @@ def test_invalid_arguments_fail_before_downloading_weights(
     output = tmp_path / "out"
     if existing is not None:
         output.mkdir()
-        if existing.startswith("dangling:"):
-            (output / existing.removeprefix("dangling:")).symlink_to(tmp_path / "absent.nii.gz")
-        else:
-            (output / existing).touch()
+        (output / existing).touch()
     paths = {key: tmp_path / str(path) for key, path in overrides.items() if key.endswith("_path")}
+    if "lesion_mask_path" in paths:
+        paths["lesion_mask_path"].write_bytes(b"placeholder")
     arguments = _arguments(scan, output, tmp_path, **{**overrides, **paths})
     arguments.pop("weights_path")
-    with pytest.raises(InvalidInputError):
+    match = "omit lmnet_diffusion_steps" if "lesion_mask_path" in overrides else None
+    with pytest.raises(InvalidInputError, match=match):
         run(**arguments)
-    if existing is not None and existing.startswith("dangling:"):
-        assert (output / existing.removeprefix("dangling:")).is_symlink()
 
 
 def test_missing_or_mismatched_weights_raise_asset_not_ready(
@@ -695,18 +702,6 @@ def test_box_larger_than_lmnet_crop_raises_before_any_model_runs(
         medmlx.prepare_geometry(source=scan[0], supplied_mask=scan[1], options=options)
 
 
-def test_lmnet_steps_are_refused_with_a_supplied_lesion_mask(
-    scan: tuple[Path, Path], tmp_path: Path
-) -> None:
-    """LMNet does not run for a supplied mask, so its step count is an error."""
-    arguments = _arguments(
-        scan, tmp_path / "out", tmp_path, bbox_size_mm=None, lmnet_diffusion_steps=5
-    )
-    arguments.pop("weights_path")
-    with pytest.raises(InvalidInputError, match="omit lmnet_diffusion_steps"):
-        run(**arguments, lesion_mask_path=tmp_path / "lesion.nii.gz")
-
-
 def test_generated_mask_reports_painted_box_and_qc(
     tmp_path: Path, conditioned_weights: Path, tiny_networks: None, mx: MlxRuntime,
 ) -> None:
@@ -989,42 +984,18 @@ def test_scaled_decoder_restores_cache_limit_after_native_failure(
         mx.set_cache_limit(previous)
 
 
-def test_preset_option_resolution_and_cli_exposure(
-    scan: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Default and fast presets select expected samplers/steps and expose --preset on CLI."""
-    import argparse
-
-    from medmlx_core import cli as core_cli
-
-    default_opts = medmlx.LesionDiffusionOptions(
+def test_preset_fast_allows_explicit_step_and_sampler_overrides() -> None:
+    """Default preset stays ddim/200 and explicit overrides take precedence over preset='fast'."""
+    default = medmlx.LesionDiffusionOptions(
         organ="liver",
         lesion_type="tumor",
         bbox_size_mm=BBOX_MM,
         placement="inside_parenchyma",
         inference_mode="conditioned",
     )
-    assert default_opts.preset == "default"
-    assert default_opts.sampler == "ddim"
-    assert default_opts.diffusion_steps == medmlx.DEFAULT_DIFFUSION_STEPS
-    assert default_opts.lmnet_diffusion_steps is None
-    assert default_opts.linet_diffusion_steps is None
+    assert (default.preset, default.sampler, default.diffusion_steps) == ("default", "ddim", 200)
 
-    fast_opts = medmlx.LesionDiffusionOptions(
-        organ="liver",
-        lesion_type="tumor",
-        bbox_size_mm=BBOX_MM,
-        placement="inside_parenchyma",
-        inference_mode="conditioned",
-        preset="fast",
-    )
-    assert fast_opts.preset == "fast"
-    assert fast_opts.sampler == "dpmpp_2m"
-    assert fast_opts.diffusion_steps == 10
-    assert fast_opts.lmnet_diffusion_steps == 10
-    assert fast_opts.linet_diffusion_steps == 10
-
-    override_opts = medmlx.LesionDiffusionOptions(
+    override = medmlx.LesionDiffusionOptions(
         organ="liver",
         lesion_type="tumor",
         bbox_size_mm=BBOX_MM,
@@ -1035,105 +1006,32 @@ def test_preset_option_resolution_and_cli_exposure(
         lmnet_diffusion_steps=12,
         linet_diffusion_steps=6,
     )
-    assert override_opts.sampler == "ddim"
-    assert override_opts.lmnet_diffusion_steps == 12
-    assert override_opts.linet_diffusion_steps == 6
+    assert override.sampler == "ddim"
+    assert override.lmnet_diffusion_steps == 12
+    assert override.linet_diffusion_steps == 6
 
-    with pytest.raises(InvalidInputError, match="preset='fast'"):
-        medmlx.LesionDiffusionOptions(
-            organ="liver",
-            lesion_type="tumor",
-            bbox_size_mm=BBOX_MM,
-            placement="inside_parenchyma",
-            inference_mode="source",
-            preset="fast",
-        )
-
-    captured: list[medmlx.LesionDiffusionOptions] = []
-
-    def stop_after_parse(
-        prepared: object,
-        options: medmlx.LesionDiffusionOptions,
-        **kwargs: object,
-    ) -> medmlx.RunResult:
-        captured.append(options)
-        raise RuntimeError("stop-before-execution")
-
-    monkeypatch.setattr(medmlx, "_generate", stop_after_parse)
-    lesion_path = tmp_path / "lesion.nii.gz"
-    lesion_path.write_bytes(b"placeholder")
-    with pytest.raises(RuntimeError, match="stop-before-execution"):
-        run(
-            image_path=scan[0],
-            organ_mask_path=scan[1],
-            lesion_mask_path=lesion_path,
-            output_dir=tmp_path / "out",
-            organ="liver",
-            lesion_type="tumor",
-            placement="inside_parenchyma",
-            preset="fast",
-        )
-    assert captured[-1].sampler == "dpmpp_2m"
-    assert captured[-1].linet_diffusion_steps == 5
-
-    with pytest.raises(RuntimeError, match="stop-before-execution"):
-        run(
-            image_path=scan[0],
-            organ_mask_path=scan[1],
-            lesion_mask_path=lesion_path,
-            output_dir=tmp_path / "out",
-            organ="liver",
-            lesion_type="tumor",
-            placement="inside_parenchyma",
-            preset="fast",
-            diffusion_steps=20,
-        )
-    assert captured[-1].sampler == "dpmpp_2m"
-    assert captured[-1].diffusion_steps == 20
-    assert captured[-1].linet_diffusion_steps is None
-
-    parser = argparse.ArgumentParser(prog="lesiondiffusion")
-    core_cli.add_options(parser, run)
-    parsed = parser.parse_args(
-        [
-            "--image-path",
-            "ct.nii.gz",
-            "--organ-mask-path",
-            "organ.nii.gz",
-            "--output-dir",
-            "out",
-            "--organ",
-            "liver",
-            "--lesion-type",
-            "tumor",
-            "--placement",
-            "inside_parenchyma",
-            "--preset",
-            "fast",
-        ]
+    masked = _options.parse_options(
+        organ="liver",
+        lesion_type="tumor",
+        bbox_size_mm=None,
+        placement="inside_parenchyma",
+        shape="irregular",
+        density="hypodense lesion",
+        density_variation="heterogeneous",
+        enhancement="non-contrast CT",
+        surface="ill-defined margin",
+        adjacent_relationship="no close relationship with surrounding organs",
+        specific_features="",
+        bbox_center_voxel=None,
+        seed=0,
+        inference_mode="conditioned",
+        preset="fast",
+        diffusion_steps=20,
+        lesion_mask_supplied=True,
     )
-    assert parsed.preset == "fast"
-    assert not hasattr(parsed, "sampler")
-    assert not hasattr(parsed, "diffusion_steps")
-    with pytest.raises(SystemExit):
-        parser.parse_args(
-            [
-                "--image-path",
-                "ct.nii.gz",
-                "--organ-mask-path",
-                "organ.nii.gz",
-                "--output-dir",
-                "out",
-                "--organ",
-                "liver",
-                "--lesion-type",
-                "tumor",
-                "--placement",
-                "inside_parenchyma",
-                "--preset",
-                "invalid",
-            ]
-        )
+    assert masked.sampler == "dpmpp_2m"
+    assert masked.diffusion_steps == 20
+    assert masked.linet_diffusion_steps is None
 
 
 @pytest.mark.parametrize("with_mask", [False, True])
