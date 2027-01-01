@@ -33,29 +33,15 @@ from medmlx_core.weights import weights_dir, weights_revision
 from lesiondiffusion_mlx._arrays import BoolArray, FloatArray, HostArray, NumericArray
 from lesiondiffusion_mlx._geometry import (
     Geometry,
+    bbox_slices,
     linet_latent_window,
     require_linet_coverage,
-)
-from lesiondiffusion_mlx._geometry import (
-    StandardizedVolume as StandardizedVolume,
 )
 from lesiondiffusion_mlx._geometry import (
     bbox_mask as bbox_mask,
 )
 from lesiondiffusion_mlx._geometry import (
-    bbox_slices as bbox_slices,
-)
-from lesiondiffusion_mlx._geometry import (
-    lesion_box as lesion_box,
-)
-from lesiondiffusion_mlx._geometry import (
     prepare_geometry as _prepare_geometry_impl,
-)
-from lesiondiffusion_mlx._geometry import (
-    prepare_lesion_mask as _prepare_lesion_mask_impl,
-)
-from lesiondiffusion_mlx._geometry import (
-    prepare_organ_mask as prepare_organ_mask,
 )
 from lesiondiffusion_mlx._geometry import (
     resolve_bbox_center as resolve_bbox_center,
@@ -67,34 +53,24 @@ from lesiondiffusion_mlx._options import (
     DEFAULT_DIFFUSION_STEPS as DEFAULT_DIFFUSION_STEPS,
 )
 from lesiondiffusion_mlx._options import (
-    DEFAULT_INFERENCE_MODE as DEFAULT_INFERENCE_MODE,
-)
-from lesiondiffusion_mlx._options import (
-    DEFAULT_OUTPUT_REGION as DEFAULT_OUTPUT_REGION,
-)
-from lesiondiffusion_mlx._options import (
-    DEFAULT_SEED as DEFAULT_SEED,
-)
-from lesiondiffusion_mlx._options import (
-    LESION_MASK,
-    ORGAN_MASK,
-    RAW_SYNTHETIC_CT,
-    SYNTHETIC_CT,
+    DEFAULT_INFERENCE_MODE,
+    DEFAULT_OUTPUT_REGION,
+    DEFAULT_SEED,
+    MODEL_ID,
+    TOKENIZER_FILE,
+    WARNING,
+    GenerationSpec,
+    LesionDiffusionOptions,
+    NativeRuntime,
     PathArg,
+    VqSelection,
     linet_attributes,
     lmnet_attributes,
+    load_stage,
     parse_options,
-    resolved_steps,
+    require_weights,
+    source_organ_label,
     structured_report,
-)
-from lesiondiffusion_mlx._options import (
-    LOCALIZATION_MARGIN_MM as LOCALIZATION_MARGIN_MM,
-)
-from lesiondiffusion_mlx._options import (
-    MODEL_ID as MODEL_ID,
-)
-from lesiondiffusion_mlx._options import (
-    SOURCE_INFERENCE_STAGES as SOURCE_INFERENCE_STAGES,
 )
 from lesiondiffusion_mlx._options import (
     SOURCE_ORGAN_LABELS as SOURCE_ORGAN_LABELS,
@@ -103,49 +79,13 @@ from lesiondiffusion_mlx._options import (
     SOURCE_REF as SOURCE_REF,
 )
 from lesiondiffusion_mlx._options import (
-    TOKENIZER_FILE as TOKENIZER_FILE,
-)
-from lesiondiffusion_mlx._options import (
-    WARNING as WARNING,
-)
-from lesiondiffusion_mlx._options import (
-    WEIGHT_STAGES as WEIGHT_STAGES,
-)
-from lesiondiffusion_mlx._options import (
-    WEIGHTS_HINT as WEIGHTS_HINT,
-)
-from lesiondiffusion_mlx._options import (
-    GenerationSpec as GenerationSpec,
-)
-from lesiondiffusion_mlx._options import (
-    LesionDiffusionOptions as LesionDiffusionOptions,
-)
-from lesiondiffusion_mlx._options import (
-    NativeRuntime as NativeRuntime,
-)
-from lesiondiffusion_mlx._options import (
-    OutputValidation as OutputValidation,
-)
-from lesiondiffusion_mlx._options import (
     RunDetails as RunDetails,
 )
 from lesiondiffusion_mlx._options import (
     RunResult as RunResult,
 )
 from lesiondiffusion_mlx._options import (
-    VqSelection as VqSelection,
-)
-from lesiondiffusion_mlx._options import (
     json_safe as _json_safe,
-)
-from lesiondiffusion_mlx._options import (
-    load_stage as load_stage,
-)
-from lesiondiffusion_mlx._options import (
-    require_weights as require_weights,
-)
-from lesiondiffusion_mlx._options import (
-    source_organ_label as source_organ_label,
 )
 from lesiondiffusion_mlx._outputs import (
     apply_lesion_change as apply_lesion_change,
@@ -154,13 +94,8 @@ from lesiondiffusion_mlx._outputs import (
     input_grid as _input_grid,
 )
 from lesiondiffusion_mlx._outputs import (
-    localize_output as localize_output,
-)
-from lesiondiffusion_mlx._outputs import (
-    materialize_arrays as materialize_arrays,
-)
-from lesiondiffusion_mlx._outputs import (
-    output_paths as output_paths,
+    materialize_arrays,
+    output_filenames,
 )
 from lesiondiffusion_mlx._scaled_vq import ScaledVqDecoder
 from lesiondiffusion_mlx._slab_vq import SlabVqAutoencoder, require_slab_capacity
@@ -193,6 +128,12 @@ from lesiondiffusion_mlx.mlx_sampling import (
     DdimSampler,
     Dpmpp2mSampler,
 )
+
+Sampler = Literal["ddim", "dpmpp_2m"]
+DecoderMode = Literal["reference", "scaled_fp16"]
+VqMode = Literal["auto", "whole", "slab"]
+InferenceMode = Literal["conditioned", "source"]
+OutputRegion = Literal["full", "box", "lesion"]
 
 # Measured defaults. Scaled decoder: a 4 GiB cap was swept against the native default
 # and 2, 1 and 0 GiB (docs/technical.md); it cut process footprint 11.124 to 6.907 GB
@@ -273,23 +214,6 @@ def prepare_geometry(
     )
 
 
-def prepare_lesion_mask(
-    *,
-    reference: StandardizedVolume,
-    supplied_mask: Path,
-    organ_mask: BoolArray,
-    resampling: Literal["source", "affine"] = "source",
-) -> tuple[BoolArray, dict[str, object]]:
-    """Load a supplied binary lesion mask using current LINet crop constants."""
-    return _prepare_lesion_mask_impl(
-        reference=reference,
-        supplied_mask=supplied_mask,
-        organ_mask=organ_mask,
-        resampling=resampling,
-        linet_crop=LINET_CROP,
-    )
-
-
 @dataclass(slots=True)
 class _PreparedState:
     """One host's bounded in-memory preparation, released with its session."""
@@ -306,8 +230,12 @@ class _Preparation:
         self._identity: _PreparedIdentity | None = None
         self.state = _PreparedState()
 
-    def bind(self, files: Sequence[Path], options: LesionDiffusionOptions) -> None:
-        """Reject changed files/settings before any cached data can be reused."""
+    def prepare(
+        self, source: Path, mask: Path, lesion: Path, directory: Path,
+        options: LesionDiffusionOptions,
+    ) -> Geometry:
+        """Reuse only the last validated case, including its weight and mode identity."""
+        files = (source, mask, lesion, directory / "model.safetensors", directory / TOKENIZER_FILE)
         records: list[tuple[str, int, int, int, int, int]] = []
         for path in files:
             resolved = path.resolve()
@@ -320,12 +248,15 @@ class _Preparation:
             tuple(records), options.organ, options.inference_mode,
             options.decoder_mode, options.vq_mode, options.output_region,
         )
-        if self._identity is not None and self._identity != identity:
-            raise InvalidInputError(
-                "LesionDiffusion model inputs, weights or execution modes changed; "
-                "load a new model for another CT, lesion mask or mode"
-            )
+        if self._identity == identity and self.state.geometry is not None:
+            return self.state.geometry
+        self.state = _PreparedState()
+        geometry = prepare_geometry(
+            source=source, supplied_mask=mask, supplied_lesion=lesion, options=options
+        )
+        self.state.geometry = geometry
         self._identity = identity
+        return geometry
 
 
 def estimate_peak_bytes(
@@ -407,13 +338,13 @@ def validate_arguments(
     diffusion_steps: int | None = None,
     lmnet_diffusion_steps: int | None = None,
     linet_diffusion_steps: int | None = None,
-    sampler: str | None = None,
-    decoder_mode: str = "reference",
-    vq_mode: str = "auto",
+    sampler: Sampler | None = None,
+    decoder_mode: DecoderMode = "reference",
+    vq_mode: VqMode = "auto",
     preset: Literal["default", "fast"] = "default",
     seed: int = DEFAULT_SEED,
-    inference_mode: str = DEFAULT_INFERENCE_MODE,
-    output_region: str = DEFAULT_OUTPUT_REGION,
+    inference_mode: InferenceMode = DEFAULT_INFERENCE_MODE,
+    output_region: OutputRegion = DEFAULT_OUTPUT_REGION,
     **_: object,
 ) -> None:
     """Validate bound LesionDiffusion arguments without touching files, weights, or MLX."""
@@ -472,13 +403,13 @@ def run(
     diffusion_steps: int | None = None,
     lmnet_diffusion_steps: int | None = None,
     linet_diffusion_steps: int | None = None,
-    sampler: str | None = None,
-    decoder_mode: str = "reference",
-    vq_mode: str = "auto",
+    sampler: Sampler | None = None,
+    decoder_mode: DecoderMode = "reference",
+    vq_mode: VqMode = "auto",
     preset: Literal["default", "fast"] = "default",
     seed: int = DEFAULT_SEED,
-    inference_mode: str = DEFAULT_INFERENCE_MODE,
-    output_region: str = DEFAULT_OUTPUT_REGION,
+    inference_mode: InferenceMode = DEFAULT_INFERENCE_MODE,
+    output_region: OutputRegion = DEFAULT_OUTPUT_REGION,
     overwrite: bool = False,
 ) -> RunResult:
     """Insert one synthetic lesion into a CT and write NIfTI outputs.
@@ -499,7 +430,9 @@ def run(
         weights_path: Folder containing model.safetensors and tokenizer.json.
             Omit to download the model automatically.
         organ: Target organ name from SOURCE_ORGAN_LABELS, such as "liver".
-        lesion_type: Nonempty text describing the lesion, such as "tumor".
+        lesion_type: Output label, such as "tumor". Set appearance with shape, density
+            and surface. "Stone" (case insensitive) changes LMNet cavity text for
+            hollow organs and the mask size threshold.
         bbox_size_mm: Box dimensions [X, Y, Z] in millimeters, each at least 2.
             Required for mask generation and incompatible with lesion_mask_path.
         placement: One of "inside_parenchyma", "protruding_from_parenchyma",
@@ -574,7 +507,7 @@ def run(
 
 
 class LesionDiffusionModel:
-    """Repeated LesionDiffusion draws on one CT and supplied lesion mask."""
+    """Draw lesions across cases and reuse the last matching CT and lesion mask."""
 
     def __init__(self, *, weights_path: PathArg | None = None) -> None:
         """Resolve (downloading if omitted) the weights folder; nothing is prepared yet."""
@@ -600,16 +533,16 @@ class LesionDiffusionModel:
         specific_features: str = "",
         diffusion_steps: int | None = None,
         linet_diffusion_steps: int | None = None,
-        sampler: str | None = None,
-        decoder_mode: str = "reference",
-        vq_mode: str = "auto",
+        sampler: Sampler | None = None,
+        decoder_mode: DecoderMode = "reference",
+        vq_mode: VqMode = "auto",
         preset: Literal["default", "fast"] = "default",
         seed: int = DEFAULT_SEED,
-        inference_mode: str = DEFAULT_INFERENCE_MODE,
-        output_region: str = DEFAULT_OUTPUT_REGION,
+        inference_mode: InferenceMode = DEFAULT_INFERENCE_MODE,
+        output_region: OutputRegion = DEFAULT_OUTPUT_REGION,
         overwrite: bool = False,
     ) -> RunResult:
-        """Draw one lesion into the bound CT; see :func:`run` for each argument."""
+        """Draw one lesion into the supplied CT; see :func:`run` for each argument."""
         preparation = self._preparation
         if preparation is None:
             raise RuntimeError("LesionDiffusion model is closed")
@@ -664,7 +597,7 @@ class LesionDiffusionModel:
 
 
 def load_model(*, weights_path: PathArg | None = None) -> LesionDiffusionModel:
-    """Return a model for repeated draws on one CT and supplied lesion mask."""
+    """Return a model for draws with supplied lesion masks across one or more CTs."""
     return LesionDiffusionModel(weights_path=weights_path)
 
 
@@ -685,9 +618,9 @@ def draw_lesion_masks(
     adjacent_relationship: str = "no close relationship with surrounding organs",
     specific_features: str = "",
     diffusion_steps: int | None = None,
-    sampler: str | None = None,
+    sampler: Sampler | None = None,
     preset: Literal["default", "fast"] = "default",
-    inference_mode: str = DEFAULT_INFERENCE_MODE,
+    inference_mode: InferenceMode = DEFAULT_INFERENCE_MODE,
 ) -> list[BoolArray]:
     """Draw LMNet lesion masks for several seeds in one box, without inpainting."""
     if cast(object, bbox_center_voxel) is None:
@@ -724,8 +657,6 @@ def draw_lesion_masks(
         if anatomy_mask_path is not None
         else None
     )
-    folder = weights_dir(MODEL_ID) if weights_path is None else weights_path
-    directory = require_weights(folder, inference_mode=options.inference_mode)
     try:
         geometry = prepare_geometry(
             source=source,
@@ -733,6 +664,8 @@ def draw_lesion_masks(
             supplied_anatomy=anatomy_path,
             options=options,
         )
+        folder = weights_dir(MODEL_ID) if weights_path is None else weights_path
+        directory = require_weights(folder, inference_mode=options.inference_mode)
         organ_id, _ = source_organ_label(options.organ)
         report = structured_report(
             image_data=cast(NumericArray, geometry.reference.data),
@@ -809,13 +742,7 @@ def _run_paths(
         if lesion_mask_path is not None
         else None
     )
-    roles: dict[str, str] = {
-        "image": SYNTHETIC_CT,
-        "mask": LESION_MASK,
-        "organ_mask": ORGAN_MASK,
-    }
-    if output_region in {"box", "lesion"}:
-        roles["raw_image"] = RAW_SYNTHETIC_CT
+    roles = output_filenames(output_region)
     inputs = [path for path in (source, supplied_mask, anatomy_path, lesion_path) if path]
     outputs = output_targets(output_dir, roles, overwrite=overwrite, inputs=inputs)
     return source, supplied_mask, anatomy_path, lesion_path, outputs
@@ -848,35 +775,26 @@ def _generate(
             "LesionDiffusion anatomy_mask_path conditions only LMNet, which "
             "lesion_mask_path skips; omit anatomy_mask_path"
         )
-    folder = weights_dir(MODEL_ID) if weights_path is None else weights_path
-    directory = require_weights(folder, inference_mode=options.inference_mode)
-    if prepared is not None:
-        if lesion_path is None:
-            raise InvalidInputError("LesionDiffusion model draws need lesion_mask_path")
-        prepared.bind(
-            (
-                source,
-                supplied_mask,
-                lesion_path,
-                directory / "model.safetensors",
-                directory / TOKENIZER_FILE,
-            ),
-            options,
-        )
     started_at = datetime.now(UTC)
     started = time.perf_counter()
     try:
-        geometry = prepared.state.geometry if prepared is not None else None
-        if geometry is None:
+        directory = (
+            require_weights(weights_path, inference_mode=options.inference_mode)
+            if weights_path is not None else None
+        )
+        if prepared is None:
             geometry = prepare_geometry(
-                source=source,
-                supplied_mask=supplied_mask,
-                supplied_anatomy=anatomy_path,
-                supplied_lesion=lesion_path,
-                options=options,
+                source=source, supplied_mask=supplied_mask, supplied_anatomy=anatomy_path,
+                supplied_lesion=lesion_path, options=options,
             )
-            if prepared is not None:
-                prepared.state.geometry = geometry
+        else:
+            if lesion_path is None or directory is None:
+                raise InvalidInputError("Model draws require a lesion mask and resolved weights")
+            geometry = prepared.prepare(source, supplied_mask, lesion_path, directory, options)
+        if directory is None:
+            directory = require_weights(
+                weights_dir(MODEL_ID), inference_mode=options.inference_mode
+            )
         options, selection = select_vq_mode(
             options, geometry.source_data.shape, import_mlx()
         )
@@ -970,20 +888,24 @@ def _execute_run(
     attributes = cast(dict[str, object], cast(list[object], report[str(model_label)])[2])
     mx = import_mlx()
     stages: dict[str, dict[str, object]] = {}
-    with _generation_cache_limit(mx, options) as cache_limit:
-        image, reconstruction, mask, facts = run_native_pipeline(
-            source_ct_ras=geometry.source_data,
-            organ_mask_ras=geometry.organ_mask,
-            bbox_mask_ras=geometry.bbox_mask,
-            options=options,
-            attributes=attributes,
-            weights_dir=directory,
-            mx=mx,
-            on_stage_completed=stages.__setitem__,
-            anatomy_mask_ras=geometry.anatomy_mask,
-            lesion_mask_ras=geometry.lesion_mask,
-            prepared=prepared,
-        )
+    try:
+        with _generation_cache_limit(mx, options) as cache_limit:
+            image, reconstruction, mask, facts = run_native_pipeline(
+                source_ct_ras=geometry.source_data,
+                organ_mask_ras=geometry.organ_mask,
+                bbox_mask_ras=geometry.bbox_mask,
+                options=options,
+                attributes=attributes,
+                weights_dir=directory,
+                mx=mx,
+                on_stage_completed=stages.__setitem__,
+                anatomy_mask_ras=geometry.anatomy_mask,
+                lesion_mask_ras=geometry.lesion_mask,
+                prepared=prepared,
+            )
+    finally:
+        # The arrays are on the host now; return the decoder's freed buffers to macOS.
+        mx.clear_cache()
     if cache_limit is not None:
         facts["cache_limit_bytes"] = cache_limit
     validation, compositing = materialize_arrays(
@@ -1004,6 +926,9 @@ def _execute_run(
         "native_runtime": facts,
         "output_validation": validation,
     }
+    if geometry.lesion_mask is None and options.placement == "inside_parenchyma":
+        box = bbox_slices(geometry.center, geometry.bbox_size_voxel, geometry.organ_mask.shape)
+        spec["placement_fits"] = box is not None and bool(np.all(geometry.organ_mask[box]))
     if geometry.anatomy_mask is not None:
         spec["anatomy_mask"] = geometry.organ_source["anatomy_mask"]
     if geometry.lesion_mask is not None:
@@ -1024,7 +949,6 @@ def _run_result(
     started: float,
 ) -> RunResult:
     """Build the output paths and generation metadata for a completed run."""
-    default_steps, sampler_name = resolved_steps(options)
     grid = [int(value) for value in geometry.output_reference.shape]
     details: RunDetails = {
         "model_id": MODEL_ID,
@@ -1033,13 +957,9 @@ def _run_result(
         "lesion_type": options.lesion_type,
         "seed": options.seed,
         "preset": options.preset,
-        "diffusion_steps": default_steps,
-        "linet_diffusion_steps": (
-            default_steps
-            if options.linet_diffusion_steps is None
-            else options.linet_diffusion_steps
-        ),
-        "sampler": sampler_name,
+        "diffusion_steps": cast(int, options.diffusion_steps),
+        "linet_diffusion_steps": options.linet_steps,
+        "sampler": cast(str, options.sampler),
         "decoder_mode": options.decoder_mode,
         "vq_mode": options.vq_mode,
         "generation_spec": spec,
@@ -1070,11 +990,7 @@ def _run_result(
         "warning": WARNING,
     }
     if geometry.lesion_mask is None:
-        details["lmnet_diffusion_steps"] = (
-            default_steps
-            if options.lmnet_diffusion_steps is None
-            else options.lmnet_diffusion_steps
-        )
+        details["lmnet_diffusion_steps"] = options.lmnet_steps
     artifacts = {
         "image": artifact(kind="synthetic_image", coordinate_space="image_physical", units="HU"),
         "mask": artifact(
@@ -1189,12 +1105,12 @@ def run_native_pipeline(
         "model_organ_label": organ_id,
         "sampling": (
             "source_uniform_ddim_eta_1"
-            if resolved_steps(options)[1] == "ddim"
+            if options.sampler == "ddim"
             else "dpmpp_2m_linspace_deterministic"
         ),
         "synchronization": (
             "mx.eval_each_ddim_step_and_export"
-            if resolved_steps(options)[1] == "ddim"
+            if options.sampler == "ddim"
             else "mx.eval_each_solver_step_and_export"
         ),
         "seed_contract": (
@@ -1232,13 +1148,8 @@ def _lmnet_sampler(
         np.stack((anatomy[crop].astype(np.float64) / 104.0, organ[crop], bbox[crop]))[None],
         dtype=mx.float32,
     )
-    default_steps, sampler_name = resolved_steps(options)
-    diffusion_steps = (
-        default_steps
-        if options.lmnet_diffusion_steps is None
-        else options.lmnet_diffusion_steps
-    )
-    sampler_class = DdimSampler if sampler_name == "ddim" else Dpmpp2mSampler
+    diffusion_steps = options.lmnet_steps
+    sampler_class = DdimSampler if options.sampler == "ddim" else Dpmpp2mSampler
     sampler = sampler_class(lmnet.weights["alphas_cumprod"], mx, diffusion_steps)
     sample = (
         sampler.prepare(lmnet.prepare_denoiser(condition), conditioning)
@@ -1259,7 +1170,7 @@ def _lmnet_sampler(
                 cast(FloatArray, np.array(samples))[0, 0], bbox[crop]
             )
             lesion[crop] = component
-            if int(np.sum(component)) > (50 if "stone" in options.lesion_type else 400):
+            if int(np.sum(component)) > options.lmnet_voxel_threshold:
                 break
         if not np.any(lesion):
             raise ModelExecutionError(
@@ -1284,12 +1195,7 @@ def _run_lmnet(
     """Generate and validate a lesion mask within the selected crop."""
     lm_started = time.perf_counter()
     optimized = options.inference_mode == "conditioned"
-    default_steps, sampler_name = resolved_steps(options)
-    diffusion_steps = (
-        default_steps
-        if options.lmnet_diffusion_steps is None
-        else options.lmnet_diffusion_steps
-    )
+    diffusion_steps = options.lmnet_steps
     draw, actual_steps = _lmnet_sampler(
         organ, bbox, options, lm_attributes, directory, tokenizer_path, mx, anatomy=anatomy
     )
@@ -1302,6 +1208,7 @@ def _run_lmnet(
         del draw
         gc.collect()
         mx.clear_cache()
+    lesion_voxels = int(np.sum(lesion))
     lm_stage: dict[str, object] = {
         "status": "completed",
         "device": str(mx.default_device()),
@@ -1309,9 +1216,10 @@ def _run_lmnet(
         "crop_shape": list(LMNET_CROP),
         "diffusion_steps_requested": diffusion_steps,
         "diffusion_steps_actual": actual_steps,
-        "sampler": sampler_name,
+        "sampler": options.sampler,
         "attempts": attempts,
-        "lesion_voxels": int(np.sum(lesion)),
+        "lesion_voxels": lesion_voxels,
+        "qc_passed": lesion_voxels > options.lmnet_voxel_threshold,
         "finite": True,
         "attention": "flash_fp32_self_mlx_fused_padded_cross" if optimized else "source_explicit",
         "denoiser_compiled": optimized,
@@ -1386,13 +1294,8 @@ def _run_linet(
     load_elapsed += time.perf_counter() - load_started
     nax_convolutions += len(linet.nax_weights)
     selection = (slice(None), slice(None), *linet_latent_window(lesion, linet_crop=LINET_CROP))
-    default_steps, sampler_name = resolved_steps(options)
-    diffusion_steps = (
-        default_steps
-        if options.linet_diffusion_steps is None
-        else options.linet_diffusion_steps
-    )
-    sampler_class = DdimSampler if sampler_name == "ddim" else Dpmpp2mSampler
+    diffusion_steps = options.linet_steps
+    sampler_class = DdimSampler if options.sampler == "ddim" else Dpmpp2mSampler
     sampler = sampler_class(linet.weights["alphas_cumprod"], mx, diffusion_steps)
     actual_steps = len(sampler.timesteps)
     sampling_started = time.perf_counter()
@@ -1468,7 +1371,7 @@ def _run_linet(
         "output_shape": list(image.shape),
         "diffusion_steps_requested": diffusion_steps,
         "diffusion_steps_actual": actual_steps,
-        "sampler": sampler_name,
+        "sampler": options.sampler,
         "finite": True,
         "attention": (
             "source_explicit"

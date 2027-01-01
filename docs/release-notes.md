@@ -1,11 +1,24 @@
 # Release notes
 
-## 0.5.1
+## 0.6.0
 
-Keeps the model loaded across MedMLX cohort cases and adds Python 3.14 support.
+Cohort runs now refresh the inputs for each case and report where the lesion was placed and whether its mask passed quality checks. The package now supports MLX 0.33.
 
 ### Highlights
-- **Faster cohorts.** MedMLX cohort runs load the model once instead of once per case.
+
+- **Use a different CT for each case.** One loaded model accepts a new CT and lesion mask per case. Consecutive cases with the same inputs reuse the prepared CT.
+- **See placement and mask quality.** `details` records whether the box fits inside the organ and whether the generated mask passed its size check.
+
+### Fixes
+
+- **Return memory after each run.** The memory used to decode the CT goes back to macOS when a run finishes.
+
+## 0.5.1
+
+Reuses CT preparation across matching MedMLX cohort cases and adds Python 3.14 support.
+
+### Highlights
+- **Cohorts.** Cases that share a CT, masks and settings reuse CT preparation.
 - **Python 3.14 support.** Installs on Python 3.13 and 3.14.
 
 ### Fixes
@@ -63,7 +76,7 @@ masks = draw_lesion_masks(
 Adds reusable multi-draw sessions via `load_model()`, fast DPM-Solver++ 2M sampling with scaled FP16 decoding, and `medmlx-core` result alignment.
 
 ### Highlights
-- **Reuse loaded weights across draws.** `load_model()` loads weights once and reuses validated geometry and the encoded CT latent across repeated `model.run(...)` calls for different seeds or phenotype prompts.
+- **Reuse CT preparation.** `load_model()` reuses geometry and the encoded CT for repeated draws on the same inputs. Each draw reloads the inpainting and decoding weights.
 - **Faster DPM-Solver++ 2M sampling.** Pass `sampler="dpmpp_2m"` and set per-stage counts with `lmnet_diffusion_steps` and `linet_diffusion_steps` (source mode continues to use DDIM).
 - **Scaled FP16 decoding on M5-class GPUs.** Set `decoder_mode="scaled_fp16"` on M5-class GPUs with NAX enabled for roughly 0.12 HU average difference (below 0.5 HU max) from the default FP32 decoder.
 

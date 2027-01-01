@@ -568,6 +568,8 @@ def prepare_geometry(
         bbox_size = tuple(round(size_mm[index] / spacing_mm[index]) for index in range(3))
         bbox_size_voxel = cast(tuple[int, int, int], bbox_size)
         require_box_in_lmnet_crop(bbox_size_voxel, lmnet_crop=lmnet_crop)
+        # Source paints half-open slices of equal radius around the center.
+        bbox_size_voxel = cast(tuple[int, int, int], tuple(n // 2 * 2 for n in bbox_size))
         center = resolve_bbox_center(
             organ_mask=organ_mask,
             bbox_size=bbox_size_voxel,

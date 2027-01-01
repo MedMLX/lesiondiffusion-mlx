@@ -12,7 +12,7 @@ compilation, sampling and NIfTI writing, as the public API currently does.
 
 Every call writes into a new temporary directory, cleaned at process exit.
 Set ``LESION_BENCH_EVIDENCE`` to retain a per-process workload description and
-complete development-code patch outside the temporary inference outputs.
+Git revision outside the temporary inference outputs.
 Per-call stage records are collected in memory and written once at process exit.
 The benchmark runner owns timing, warmup, repeated calls and memory measurements.
 
@@ -37,6 +37,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
+    from lesiondiffusion_mlx import medmlx
     from lesiondiffusion_mlx._arrays import HostArray
     from lesiondiffusion_mlx.medmlx import RunResult
 
@@ -49,7 +50,7 @@ def case() -> dict[str, object]:
 def _case(variant: str) -> dict[str, object]:
     """Bind one explicit implementation to the configured workload."""
     from baseline import baseline_execution
-    from pipeline import runtime_diagnostics, source_patch
+    from pipeline import runtime_diagnostics
 
     from lesiondiffusion_mlx.medmlx import run
 
@@ -89,12 +90,10 @@ def _case(variant: str) -> dict[str, object]:
     if evidence_name:
         evidence = Path(evidence_name) / f"{variant}-{os.getpid()}"
         evidence.mkdir(parents=True, exist_ok=False)
-        (evidence / "source.patch").write_text(source_patch(root))
         metadata: dict[str, object] = {
             "revision": subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=root, text=True
             ).strip(),
-            "patch": "source.patch",
             "python": sys.version,
             "executable": sys.executable,
             "mlx_version": importlib.metadata.version("mlx"),
@@ -154,12 +153,12 @@ def _case(variant: str) -> dict[str, object]:
                 diffusion_steps=steps,
                 lmnet_diffusion_steps=lmnet_steps if lesion is None else None,
                 linet_diffusion_steps=linet_steps,
-                sampler=sampler,
-                decoder_mode=decoder_mode,
-                vq_mode=vq_mode,
+                sampler=cast("medmlx.Sampler", sampler),
+                decoder_mode=cast("medmlx.DecoderMode", decoder_mode),
+                vq_mode=cast("medmlx.VqMode", vq_mode),
                 seed=seed,
-                inference_mode=mode,
-                output_region=region,
+                inference_mode=cast("medmlx.InferenceMode", mode),
+                output_region=cast("medmlx.OutputRegion", region),
             )
         mx.synchronize()
         if evidence_name:

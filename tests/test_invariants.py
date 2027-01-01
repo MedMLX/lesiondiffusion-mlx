@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -11,7 +12,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from medmlx_core.errors import InvalidInputError
-from medmlx_core.group_norm import GROUP_NORM_CHUNK
+from medmlx_core.group_norm import GROUP_NORM_CHUNK, group_norm_affine
 from medmlx_core.runtime import import_mlx
 from medmlx_core.volumes import write_volume
 
@@ -286,80 +287,17 @@ def test_nax_disable_env_disables_flash_attention_in_unet(
     assert bool(mx.all(mx.isfinite(out)).item())
 
 
-def test_load_stage_reads_only_requested_stage_and_matches_mx_load(tmp_path: Path) -> None:
-    """load_stage matches mx.load across dtypes/prefixes without reading other stages."""
-    import json
-    import struct
-
-    from lesiondiffusion_mlx._options import load_stage
-
+def test_load_stage_filters_stage_and_submodule_before_casting(tmp_path: Path) -> None:
     mx = _mx()
-    stage_dir = tmp_path / "weights"
-    stage_dir.mkdir()
-    tensors = {
-        "vq.encoder.f32": mx.array(np.array([1.25, -2.5], dtype=np.float32)),
-        "vq.encoder.f16": mx.array(np.array([[0.5, -1.5]], dtype=np.float16)),
-        "vq.quant.i32": mx.array(np.array([7, -9], dtype=np.int32)),
-        "vq.quant.i64": mx.array(np.array([11, 13], dtype=np.int64)),
-        "vq.quant.flag": mx.array(np.array([True, False], dtype=np.bool_)),
-        "vq.decoder.u8": mx.array(np.array([0, 255], dtype=np.uint8)),
-        "other.skip": mx.array(np.array([42.0], dtype=np.float32)),
-    }
-    bf16_u16 = np.array([0x3F80, 0xC000], dtype="<u2")  # 1.0, -2.0 in bfloat16
-    tensors["vq.encoder.bf16"] = mx.array(bf16_u16).view(mx.bfloat16)
-
-    parity_file = stage_dir / "model.safetensors"
-    mx.save_safetensors(str(parity_file), tensors)
-    ref = mx.load(str(parity_file), format="safetensors")
-    got = load_stage(
-        stage_dir, "vq", mx, dtype=mx.float32, prefixes=("encoder.", "quant.", "decoder.")
-    )
-    expected_keys = {
-        "encoder.f32",
-        "encoder.f16",
-        "encoder.bf16",
-        "quant.i32",
-        "quant.i64",
-        "quant.flag",
-        "decoder.u8",
-    }
-    assert set(got) == expected_keys
-    mx.eval(got)
-    for short_key in expected_keys:
-        full_key = f"vq.{short_key}"
-        np.testing.assert_array_equal(
-            np.asarray(got[short_key], dtype=np.float32),
-            np.asarray(ref[full_key].astype(mx.float32), dtype=np.float32),
-        )
-
-    # Now append an unrequested stage entry with bogus dtype & out-of-range offsets;
-    # load_stage("vq", ...) must only parse/seek matching entries and ignore it.
-    payload_bytes = b"".join([
-        np.array([1.25, -2.5], dtype="<f4").tobytes(),
-        bf16_u16.tobytes(),
-    ])
-    header = {
-        "vq.encoder.f32": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
-        "vq.encoder.bf16": {"dtype": "BF16", "shape": [2], "data_offsets": [8, 12]},
-        "other.corrupt": {
-            "dtype": "UNSUPPORTED_STAGE_DTYPE",
-            "shape": [4],
-            "data_offsets": [99999, 100999],
-        },
-    }
-    header_bytes = json.dumps(header).encode("utf-8")
-    (stage_dir / "model.safetensors").write_bytes(
-        struct.pack("<Q", len(header_bytes)) + header_bytes + payload_bytes
-    )
-    selective = load_stage(stage_dir, "vq", mx, dtype=mx.float32, prefixes=("encoder.",))
-    assert set(selective) == {"encoder.f32", "encoder.bf16"}
-    mx.eval(selective)
-    np.testing.assert_array_equal(
-        np.asarray(selective["encoder.f32"], dtype=np.float32), [1.25, -2.5]
-    )
-    np.testing.assert_array_equal(
-        np.asarray(selective["encoder.bf16"], dtype=np.float32), [1.0, -2.0]
-    )
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {
+        "vq.encoder.bias": mx.array([1.25, -2.5], dtype=mx.bfloat16),
+        "vq.decoder.bias": mx.array([3]),
+        "other.encoder.bias": mx.array([4]),
+    })
+    stage = _options.load_stage(tmp_path, "vq", mx, dtype=mx.float32, prefixes=("encoder.",))
+    assert set(stage) == {"encoder.bias"}
+    assert stage["encoder.bias"].dtype == mx.float32
+    np.testing.assert_array_equal(np.asarray(stage["encoder.bias"], dtype=np.float32), [1.25, -2.5])
 
 
 def test_lmnet_cavity_follows_pinned_inference() -> None:
@@ -377,7 +315,7 @@ def test_lmnet_cavity_follows_pinned_inference() -> None:
     assert cavity("liver", "tumor", "inside_parenchyma") == (
         "protruding from the parenchymal organ,"
     )
-    assert cavity("gallbladder", "stone", "inside_parenchyma") == (
+    assert cavity("gallbladder", "Gallbladder Stone", "inside_parenchyma") == (
         "within the lumen of a hollow organ,"
     )
     assert cavity("colon", "tumor", "within_lumen") == "wall thickening,"
@@ -397,6 +335,14 @@ def test_run_rejects_missing_supplied_mask_before_weights_download(
         raise AssertionError("weights_dir must not be called when inputs are missing")
 
     monkeypatch.setattr(medmlx, "weights_dir", fail_download)
+    bad_ct = tmp_path / "invalid.nii"
+    bad_ct.write_bytes(b"invalid header")
+    with pytest.raises(InvalidInputError, match="input CT"):
+        medmlx.run(
+            image_path=bad_ct, organ_mask_path=organ, output_dir=tmp_path / "out",
+            organ="liver", lesion_type="tumor", bbox_size_mm=(6, 6, 6),
+            placement="inside_parenchyma",
+        )
     with pytest.raises(InvalidInputError, match="lesion_mask_path"):
         medmlx.run(
             image_path=ct,
@@ -420,53 +366,61 @@ def test_run_rejects_missing_supplied_mask_before_weights_download(
         )
 
 
-def test_large_partials_affine_matches_float64_for_unaligned_large_size() -> None:
+def test_large_moments_affine_matches_float64_for_unaligned_large_size() -> None:
     """Float64 chunk weights prevent precision drift when size > 2**24 is not chunk-aligned."""
     mx = _mx()
-    groups = 16
-    channels = 32
-    head_size = 64
+    groups, channels = 16, 32
     size = (1 << 24) + 7168
     chunks = -(-size // GROUP_NORM_CHUNK)
-    n_prefix = (chunks - 1) * GROUP_NORM_CHUNK
-    n_last = size - n_prefix
+    counts = np.full(chunks, float(GROUP_NORM_CHUNK))
+    counts[-1] = size - (chunks - 1) * GROUP_NORM_CHUNK
     rng = np.random.default_rng(7)
-    anchor_val = rng.normal(0.0, 1.0, size=(groups,)).astype(np.float32)
-    head_np = np.zeros((channels, head_size), dtype=np.float32)
-    head_np.reshape(groups, channels // groups, head_size)[:, 0, 0] = anchor_val
-    chunk_means = rng.normal(0.2, 0.5, size=(groups, chunks)).astype(np.float32)
-    chunk_vars = rng.uniform(0.5, 2.0, size=(groups, chunks)).astype(np.float32)
-    counts = np.full((groups, chunks), float(GROUP_NORM_CHUNK), dtype=np.float64)
-    counts[:, -1] = float(n_last)
-    s_np = (chunk_means * counts).astype(np.float32)
-    ss_np = ((chunk_vars + chunk_means * chunk_means) * counts).astype(np.float32)
-    partials_np = np.stack([s_np, ss_np], axis=-1).reshape(-1)
-    weight_np = rng.normal(1.0, 0.2, size=(channels,)).astype(np.float32)
-    bias_np = rng.normal(0.0, 0.2, size=(channels,)).astype(np.float32)
+    group_means = rng.normal(0.0, 100.0, size=(groups, 1))
+    means = (group_means + rng.normal(0.2, 0.5, size=(groups, chunks))).astype(np.float32)
+    squares = (rng.uniform(0.5, 2.0, size=(groups, chunks)) * counts).astype(np.float32)
+    weight = rng.normal(1.0, 0.2, size=(channels,)).astype(np.float32)
+    bias = rng.normal(0.0, 0.2, size=(channels,)).astype(np.float32)
 
-    got = _slab_vq.large_partials_affine(
-        mx.array(head_np),
-        mx.array(partials_np),
-        mx.array(weight_np),
-        mx.array(bias_np),
+    got = _slab_vq.large_moments_affine(
+        mx.array(np.stack([means, squares], axis=-1).reshape(-1)),
+        mx.array(weight),
+        mx.array(bias),
         channels=channels,
         size=size,
-        head_size=head_size,
         eps=1e-6,
         mx=mx,
     )
-    mx.eval(got)
-
-    s64 = s_np.astype(np.float64)
-    ss64 = ss_np.astype(np.float64)
-    mean_g = np.sum(s64, axis=1) / size + anchor_val.astype(np.float64)
-    chunk_ss = ss64 - (s64 * s64) / counts
-    chunk_m = s64 / counts - (np.sum(s64, axis=1, keepdims=True) / size)
-    var_g = (np.sum(chunk_ss, axis=1) + np.sum(counts * chunk_m * chunk_m, axis=1)) / size
-    rstd_g = 1.0 / np.sqrt(var_g + 1e-6)
-    rstd_c = np.repeat(rstd_g, channels // groups)
-    mean_c = np.repeat(mean_g, channels // groups)
-    scale = rstd_c * weight_np.astype(np.float64)
-    offset = bias_np.astype(np.float64) - mean_c * scale
-    expected = np.stack([scale, offset], axis=1).astype(np.float32).reshape(-1)
+    mean = np.sum(counts * means, axis=1) / size
+    deviations = squares + counts * np.square(means.astype(np.float64) - mean[:, None])
+    scale = np.repeat(1.0 / np.sqrt(deviations.sum(axis=1) / size + 1e-6), channels // groups)
+    offset = bias - np.repeat(mean, channels // groups) * scale * weight
+    expected = np.stack([scale * weight, offset], axis=1).reshape(-1)
     np.testing.assert_allclose(np.asarray(got, dtype=np.float32), expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("dtype_name", ["float16", "float32"])
+def test_slab_statistics_have_the_bits_of_whole_volume_statistics(
+    dtype_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chunks that straddle slabs and channels reduce as in the native kernel, outlier included."""
+    mx = _mx()
+    rng = np.random.default_rng(11)
+    grid, channels = (12, 61, 53), 32
+    values = rng.normal(0.3, 1.0, size=(1, channels, *grid)).astype(np.float32)
+    values[:, :, 0, 0, 0] = 150.0
+    x = mx.array(values).astype(getattr(mx, dtype_name))
+    weight, bias = (mx.array(rng.normal(size=channels).astype(np.float32)) for _ in range(2))
+    model = cast(
+        _slab_vq.SlabVqAutoencoder,
+        SimpleNamespace(mx=mx, weights={"norm.weight": weight, "norm.bias": bias}),
+    )
+    monkeypatch.setattr(_slab_vq, "_SLAB_VOXELS", 3 * 61 * 53)
+    layers = _slab_vq._SlabLayers(model, grid)  # pyright: ignore[reportPrivateUsage]
+    source = _slab_vq._Source(x)  # pyright: ignore[reportPrivateUsage]
+    slabbed = layers._affine(  # pyright: ignore[reportPrivateUsage]
+        source, "norm", 1e-6, checkpoint=False
+    )
+    whole = group_norm_affine(x, weight, bias, groups=16, eps=1e-6, mx=mx)
+    np.testing.assert_array_equal(
+        np.asarray(slabbed, dtype=np.float32), np.asarray(whole, dtype=np.float32)
+    )

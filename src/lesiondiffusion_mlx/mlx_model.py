@@ -89,6 +89,9 @@ LINET_CONFIG = UnetConfig(128, 2, (4, 8), skip_context=True)
 # 23,104-token FP32 self-attention would otherwise hold several 4.3 GB tensors,
 # which set the source-mode peak; LINet's 512 MiB FP16 similarity stays whole.
 _SIMILARITY_CHUNK_BYTES = 1 << 30
+# MLX 0.33 multiplies up to 15 rows as matrix-vector passes and up to 32 with other
+# tiles; both can round differently from the whole product.
+_MIN_CHUNK_ROWS = 33
 
 # Convolutions applied only to a nearest 2x upsampling: the UNet decoder's
 # ``Upsample.conv`` and the VQ decoder's ``upsample.conv``.
@@ -572,18 +575,19 @@ class LdmUnet(SourceLayers):
         query-row chunks, each evaluated before the next, so this path must not be
         traced by ``mx.compile`` at that size (the runner compiles only fused-attention
         denoisers). Rows are independent in both products and the row softmax. For a
-        batched product (batch x heads > 1), MLX 0.32's GEMM never chooses split-K, and
-        chunks of two or more rows avoid its GEMV path, so each element keeps its
-        reduction order: the chunked output is bitwise identical to the whole product.
+        batched product (batch x heads > 1), MLX's GEMM never chooses split-K. Chunks of
+        at least ``_MIN_CHUNK_ROWS`` rows also avoid its GEMV paths and short-product
+        tiles, so each element keeps its reduction order: the chunked output is bitwise
+        identical to the whole product.
         """
         mx = self.mx
         k = mx.swapaxes(k, -1, -2)
         batch, heads, queries = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
         row_bytes = batch * heads * int(k.shape[-1]) * q.dtype.size
-        chunks = min(-(-queries * row_bytes // _SIMILARITY_CHUNK_BYTES), queries // 2)
+        chunks = min(-(-queries * row_bytes // _SIMILARITY_CHUNK_BYTES), queries // _MIN_CHUNK_ROWS)
         if chunks <= 1 or batch * heads == 1:
             return self.softmax((q @ k) * scale) @ v
-        # Balanced bounds give every chunk at least two rows.
+        # Balanced bounds give every chunk at least _MIN_CHUNK_ROWS rows.
         bounds = [index * queries // chunks for index in range(chunks + 1)]
         pieces: list[Array] = []
         for start, stop in pairwise(bounds):

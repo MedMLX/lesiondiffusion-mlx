@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 import numpy as np
 import pytest
@@ -26,7 +26,7 @@ class RunArguments(TypedDict):
     seed: int
     diffusion_steps: int
     overwrite: NotRequired[bool]
-    inference_mode: NotRequired[str]
+    inference_mode: NotRequired[Literal["source", "conditioned"]]
 
 
 CT_SHAPE = (24, 24, 20)

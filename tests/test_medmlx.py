@@ -523,6 +523,8 @@ def test_native_generation_is_finite_and_repeats_its_seed(
         draw("first"),
         draw("again", lmnet_steps=10, linet_steps=10),
     )
+    # The decoder's freed buffers, 2.1 GB for a 160x160x128 CT, must not outlive the run.
+    assert mx.get_cache_memory() == 0
     for role, actual in first.items():
         np.testing.assert_array_equal(actual, again[role])
     for record in (details, explicit_details):
@@ -705,6 +707,64 @@ def test_lmnet_steps_are_refused_with_a_supplied_lesion_mask(
         run(**arguments, lesion_mask_path=tmp_path / "lesion.nii.gz")
 
 
+def test_generated_mask_reports_painted_box_and_qc(
+    tmp_path: Path, conditioned_weights: Path, tiny_networks: None, mx: MlxRuntime,
+) -> None:
+    """The requested box is odd and cannot fit inside this small organ."""
+    ct, organ = tmp_path / "ct.nii", tmp_path / "organ.nii"
+    mask = np.zeros(cases.CT_SHAPE, dtype=np.uint8)
+    mask[10:14, 10:14, 8:12] = 1
+    write_volume(ct, np.zeros(cases.CT_SHAPE, dtype=np.float32), np.eye(4), dtype=np.float32)
+    write_volume(organ, mask, np.eye(4), dtype=np.uint8)
+    result = run(
+        image_path=ct, organ_mask_path=organ, output_dir=tmp_path / "generated",
+        weights_path=conditioned_weights, organ="liver", lesion_type="tumor",
+        placement="inside_parenchyma", bbox_size_mm=(11, 11, 7), diffusion_steps=2,
+    )
+    spec = result["details"]["generation_spec"]
+    assert spec["bbox_size_voxel"] == [10, 10, 6]
+    assert spec.get("placement_fits") is False
+    stage = result["details"]["stages"]["lmnet"]
+    mask_data = read_volume(result["outputs"]["mask"], dtype=None).data
+    voxels = int(np.count_nonzero(mask_data))
+    assert stage["qc_passed"] is (voxels > 400)
+
+
+def test_cohort_replaces_preparation_after_invalid_and_changed_inputs(
+    tmp_path: Path, conditioned_weights: Path, tiny_networks: None, mx: MlxRuntime,
+) -> None:
+    """An invalid first case and a different CT must not poison later draws."""
+    organ, lesion = tmp_path / "organ.nii", tmp_path / "lesion.nii"
+    mask = np.zeros(cases.CT_SHAPE, dtype=np.uint8)
+    mask[2:-2, 2:-2, 2:-2] = 1
+    write_volume(organ, mask, np.eye(4), dtype=np.uint8)
+    mask.fill(0)
+    write_volume(lesion, mask, np.eye(4), dtype=np.uint8)
+    first, second = tmp_path / "first.nii", tmp_path / "second.nii"
+    for path, hu in ((first, 20), (second, 80)):
+        ct = np.full(cases.CT_SHAPE, hu, dtype=np.float32)
+        write_volume(path, ct, np.eye(4), dtype=np.float32)
+    with medmlx.load_model(weights_path=conditioned_weights) as model:
+        def draw(path: Path, output: str) -> dict[str, object]:
+            result = model.run(
+                image_path=path, organ_mask_path=organ, lesion_mask_path=lesion,
+                output_dir=tmp_path / output, organ="liver", lesion_type="tumor",
+                placement="inside_parenchyma", output_region="lesion", diffusion_steps=2,
+            )
+            return result["details"]["stages"]["linet"]
+
+        with pytest.raises(InvalidInputError, match="no lesion voxels"):
+            draw(first, "rejected")
+        mask[9:13, 9:13, 9:13] = 1
+        write_volume(lesion, mask, np.eye(4), dtype=np.uint8)
+        for path, output, reused in (
+            (first, "a", False), (first, "repeat", True), (second, "b", False),
+        ):
+            stage = draw(path, output)
+            assert stage["prepared_encoder_reused"] is reused
+            assert stage["prepared_reconstruction_reused"] is reused
+
+
 class _Draw(TypedDict):
     """Arguments of one loaded-model draw on the fixture CT and lesion mask."""
 
@@ -717,11 +777,11 @@ class _Draw(TypedDict):
     placement: str
     density: str
     seed: int
-    output_region: str
-    inference_mode: str
-    decoder_mode: str
+    output_region: medmlx.OutputRegion
+    inference_mode: medmlx.InferenceMode
+    decoder_mode: medmlx.DecoderMode
     diffusion_steps: int
-    sampler: str
+    sampler: medmlx.Sampler
 
 
 @pytest.mark.parametrize(
@@ -729,8 +789,8 @@ class _Draw(TypedDict):
     [("source", "reference"), ("conditioned", "reference"), ("conditioned", "scaled_fp16")],
 )
 def test_loaded_model_draws_match_one_shot_draws_and_rng(
-    inference_mode: str,
-    decoder_mode: str,
+    inference_mode: medmlx.InferenceMode,
+    decoder_mode: medmlx.DecoderMode,
     scan: tuple[Path, Path],
     tiny_weights: Path,
     conditioned_weights: Path,
@@ -781,13 +841,6 @@ def test_loaded_model_draws_match_one_shot_draws_and_rng(
             stage = results[1]["details"]["stages"]["linet"]
             assert stage["prepared_encoder_reused"] is (index > 0)
             assert stage["prepared_reconstruction_reused"] is (index > 0)
-        # A new valid file path cannot silently reuse another CT's preparation.
-        replacement = tmp_path / "replacement.nii.gz"
-        shutil.copyfile(scan[0], replacement)
-        changed = draw("changed")
-        changed["image_path"] = replacement
-        with pytest.raises(InvalidInputError, match="inputs, weights or execution modes"):
-            model.run(**changed)
     with pytest.raises(RuntimeError, match="closed"):
         model.run(**draw("closed"))
 
@@ -796,8 +849,8 @@ def test_loaded_model_draws_match_one_shot_draws_and_rng(
     "inference_mode,sampler", [("source", "ddim"), ("conditioned", "dpmpp_2m")]
 )
 def test_mask_draws_match_one_shot_masks(
-    inference_mode: str,
-    sampler: str,
+    inference_mode: medmlx.InferenceMode,
+    sampler: medmlx.Sampler,
     scan: tuple[Path, Path],
     tiny_weights: Path,
     conditioned_weights: Path,

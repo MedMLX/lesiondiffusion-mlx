@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import math
-import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from os import PathLike
@@ -107,6 +105,7 @@ class GenerationSpec(TypedDict):
     bbox_center_voxel: list[int]
     bbox_size_voxel: list[int]
     placement: str
+    placement_fits: NotRequired[bool]
     output_mapping: str
     resampling: str
     native_runtime: NativeRuntime
@@ -280,6 +279,22 @@ class LesionDiffusionOptions:
         if self.seed >= 2**32:
             raise InvalidInputError("LesionDiffusion seed must be less than 2**32 for MT19937")
 
+    @property
+    def is_stone(self) -> bool:
+        return "stone" in self.lesion_type.lower()
+
+    @property
+    def lmnet_voxel_threshold(self) -> int:
+        return 50 if self.is_stone else 400
+
+    @property
+    def lmnet_steps(self) -> int:
+        return self.lmnet_diffusion_steps or cast(int, self.diffusion_steps)
+
+    @property
+    def linet_steps(self) -> int:
+        return self.linet_diffusion_steps or cast(int, self.diffusion_steps)
+
 
 def source_organ_label(organ: str) -> tuple[int, str]:
     """Return ``(upstream label id, report name)`` for an organ key of ``SOURCE_ORGAN_LABELS``."""
@@ -326,22 +341,6 @@ def require_weights(path: PathArg, *, inference_mode: str = DEFAULT_INFERENCE_MO
     return directory
 
 
-_SAFETENSORS_NUMPY_DTYPES: Final[dict[str, str]] = {
-    "BOOL": "bool",
-    "F16": "<f2",
-    "F32": "<f4",
-    "F64": "<f8",
-    "I8": "<i1",
-    "U8": "<u1",
-    "I16": "<i2",
-    "U16": "<u2",
-    "I32": "<i4",
-    "U32": "<u4",
-    "I64": "<i8",
-    "U64": "<u8",
-}
-
-
 def load_stage(
     directory: Path,
     name: str,
@@ -350,47 +349,15 @@ def load_stage(
     dtype: Dtype,
     prefixes: tuple[str, ...] | None = None,
 ) -> dict[str, Array]:
-    """Load one stage from the native safetensors bundle by header byte ranges and cast."""
-    weights_file = directory / "model.safetensors"
+    """Select only this stage's lazy tensors before casting or evaluating weights."""
+    tensors = mx.load(directory / "model.safetensors", format="safetensors")
     prefix = name + "."
-    loaded: dict[str, Array] = {}
-    with weights_file.open("rb") as stream:
-        raw_len = stream.read(8)
-        if len(raw_len) != 8:
-            raise ValueError(f"Truncated safetensors header length in {weights_file}")
-        (header_len,) = struct.unpack("<Q", raw_len)
-        raw_header = stream.read(header_len)
-        if len(raw_header) != header_len:
-            raise ValueError(f"Truncated safetensors header in {weights_file}")
-        header = cast(dict[str, object], json.loads(raw_header.decode("utf-8")))
-        data_start = 8 + header_len
-        for key, entry in header.items():
-            if key == "__metadata__" or not key.startswith(prefix):
-                continue
-            short_key = key.removeprefix(prefix)
-            if prefixes is not None and not short_key.startswith(prefixes):
-                continue
-            meta = cast(dict[str, object], entry)
-            tensor_dtype = cast(str, meta["dtype"])
-            shape = tuple(int(dim) for dim in cast(list[int], meta["shape"]))
-            start, end = (int(pos) for pos in cast(list[int], meta["data_offsets"]))
-            if start < 0 or end < start:
-                raise ValueError(f"Invalid safetensors byte offsets for {key}: {(start, end)}")
-            stream.seek(data_start + start)
-            payload = stream.read(end - start)
-            if len(payload) != end - start:
-                raise ValueError(f"Truncated safetensors tensor {key} in {weights_file}")
-            if tensor_dtype == "BF16":
-                raw_u16 = np.frombuffer(payload, dtype="<u2").reshape(shape).copy()
-                tensor = mx.array(raw_u16).view(mx.bfloat16)
-            else:
-                np_dtype = _SAFETENSORS_NUMPY_DTYPES.get(tensor_dtype)
-                if np_dtype is None:
-                    raise ValueError(f"Unsupported safetensors dtype {tensor_dtype!r} for {key}")
-                host = np.frombuffer(payload, dtype=np_dtype).reshape(shape).copy()
-                tensor = mx.array(host)
-            loaded[short_key] = tensor.astype(dtype)
-    return loaded
+    return {
+        key.removeprefix(prefix): tensor.astype(dtype)
+        for key, tensor in tensors.items()
+        if key.startswith(prefix)
+        and (prefixes is None or key.removeprefix(prefix).startswith(prefixes))
+    }
 
 
 def check_box_source(
@@ -526,13 +493,6 @@ def parse_options(
     )
 
 
-def resolved_steps(options: LesionDiffusionOptions) -> tuple[int, str]:
-    """Return concrete default diffusion steps and sampler after option resolution."""
-    if options.diffusion_steps is None or options.sampler is None:
-        raise InvalidInputError("LesionDiffusion options must be resolved before execution")
-    return options.diffusion_steps, options.sampler
-
-
 def linet_attributes(
     attributes: Mapping[str, object], options: LesionDiffusionOptions
 ) -> dict[str, object]:
@@ -568,7 +528,7 @@ def lmnet_attributes(
     # supplies the same file for both, so solid organs always receive the protruding
     # phrase. ``placement`` does not enter here; it shapes box placement and LINet's text.
     if options.organ in _LMNET_HOLLOW_ORGANS:
-        cavity = "within_lumen" if "stone" in options.lesion_type else "wall_thickening"
+        cavity = "within_lumen" if options.is_stone else "wall_thickening"
     else:
         cavity = "protruding_from_parenchyma"
     lm_attributes["cavity"] = with_comma(_CAVITY_TEXT[cavity])
