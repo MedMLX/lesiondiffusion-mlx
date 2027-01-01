@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     )
     from lesiondiffusion_mlx.mlx_sampling import DdimSampler as DdimSampler
 
-__version__ = "0.5.1"
+__version__ = "0.6.0"
 
 __all__ = [
     "LINET_CONFIG",

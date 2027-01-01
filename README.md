@@ -7,7 +7,7 @@ Add synthetic lesions to CT scans and control their location, size and appearanc
 [![PyPI](https://img.shields.io/pypi/v/lesiondiffusion-mlx)](https://pypi.org/project/lesiondiffusion-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/lesiondiffusion-mlx)](https://pypi.org/project/lesiondiffusion-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/lesiondiffusion-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.6.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/lesiondiffusion-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -45,7 +45,7 @@ create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "lesiondiffusion-mlx>=0.5.1"
+uv pip install "lesiondiffusion-mlx>=0.6.0"
 ```
 
 ## Run
@@ -119,9 +119,8 @@ with load_model() as model:
 
 The model reuses geometry, the encoded CT and any reconstruction for consecutive
 draws with the same CT, masks, weights, organ, execution modes and output region.
-Each draw reloads LINet, its text encoder when used, and the decoder. To change any
-of those inputs, 0.5.1 needs a new model and raises `InvalidInputError` otherwise;
-the unreleased development version starts a fresh preparation instead.
+Each draw reloads LINet, its text encoder when used, and the decoder. Changing any
+of those inputs starts a fresh preparation.
 
 To choose among lesion shapes before inpainting, `draw_lesion_masks` samples one
 mask per seed in a fixed box and writes nothing. It takes the arguments of `run`
@@ -163,14 +162,12 @@ lesion mask, source mode ignores all phenotype text and placement.
 LMNet chooses its cavity phrase from the organ and whether the label contains
 `stone` (case insensitive). It uses the same size check for all other labels.
 After two attempts, LMNet keeps a nonempty mask even if it misses the size
-threshold (more than 50 voxels for stones or 400 otherwise). In the unreleased
-development version, check `details["stages"]["lmnet"]["qc_passed"]` before using
-the mask.
+threshold (more than 50 voxels for stones or 400 otherwise). Check
+`details["stages"]["lmnet"]["qc_passed"]` before using the mask.
 
 For `inside_parenchyma`, automatic placement falls back to an organ voxel
-if no center fits the full box. In the unreleased development version,
-`details["generation_spec"]["placement_fits"]` says whether the box lies entirely
-inside the organ.
+if no center fits the full box. `details["generation_spec"]["placement_fits"]` says
+whether the box lies entirely inside the organ.
 
 ### Limits
 
@@ -221,7 +218,7 @@ For the CLI and MCP server, install the `generate` group in an isolated tool
 environment. Skip the install if you already have `medmlx[all,mcp]`.
 
 ```sh
-uv tool install --python 3.13 "medmlx[generate,mcp]>=0.17.0"
+uv tool install --python 3.13 "medmlx[generate,mcp]>=0.18.0"
 medmlx doctor lesiondiffusion
 medmlx describe lesiondiffusion
 ```
@@ -237,4 +234,4 @@ medmlx run lesiondiffusion image_path=ct_1mm_ras.nii.gz \
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.1/LICENSE). See [third-party notices](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.5.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.
+[Apache-2.0](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.6.0/LICENSE). See [third-party notices](https://github.com/MedMLX/lesiondiffusion-mlx/blob/v0.6.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms.

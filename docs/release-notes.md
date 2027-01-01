@@ -1,9 +1,17 @@
 # Release notes
 
-## Unreleased
+## 0.6.0
 
-- **Cohorts across CTs.** Each case can supply a different CT and lesion mask. Consecutive matching cases reuse CT preparation.
-- **Quality flags.** `details` records whether the box fits inside the organ and whether the LMNet mask passed its size check.
+Cohort runs now refresh the inputs for each case and report where the lesion was placed and whether its mask passed quality checks. The package now supports MLX 0.33.
+
+### Highlights
+
+- **Use a different CT for each case.** One loaded model accepts a new CT and lesion mask per case. Consecutive cases with the same inputs reuse the prepared CT.
+- **See placement and mask quality.** `details` records whether the box fits inside the organ and whether the generated mask passed its size check.
+
+### Fixes
+
+- **Return memory after each run.** The memory used to decode the CT goes back to macOS when a run finishes.
 
 ## 0.5.1
 
