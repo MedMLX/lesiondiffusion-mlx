@@ -888,20 +888,24 @@ def _execute_run(
     attributes = cast(dict[str, object], cast(list[object], report[str(model_label)])[2])
     mx = import_mlx()
     stages: dict[str, dict[str, object]] = {}
-    with _generation_cache_limit(mx, options) as cache_limit:
-        image, reconstruction, mask, facts = run_native_pipeline(
-            source_ct_ras=geometry.source_data,
-            organ_mask_ras=geometry.organ_mask,
-            bbox_mask_ras=geometry.bbox_mask,
-            options=options,
-            attributes=attributes,
-            weights_dir=directory,
-            mx=mx,
-            on_stage_completed=stages.__setitem__,
-            anatomy_mask_ras=geometry.anatomy_mask,
-            lesion_mask_ras=geometry.lesion_mask,
-            prepared=prepared,
-        )
+    try:
+        with _generation_cache_limit(mx, options) as cache_limit:
+            image, reconstruction, mask, facts = run_native_pipeline(
+                source_ct_ras=geometry.source_data,
+                organ_mask_ras=geometry.organ_mask,
+                bbox_mask_ras=geometry.bbox_mask,
+                options=options,
+                attributes=attributes,
+                weights_dir=directory,
+                mx=mx,
+                on_stage_completed=stages.__setitem__,
+                anatomy_mask_ras=geometry.anatomy_mask,
+                lesion_mask_ras=geometry.lesion_mask,
+                prepared=prepared,
+            )
+    finally:
+        # The arrays are on the host now; return the decoder's freed buffers to macOS.
+        mx.clear_cache()
     if cache_limit is not None:
         facts["cache_limit_bytes"] = cache_limit
     validation, compositing = materialize_arrays(

@@ -523,6 +523,8 @@ def test_native_generation_is_finite_and_repeats_its_seed(
         draw("first"),
         draw("again", lmnet_steps=10, linet_steps=10),
     )
+    # The decoder's freed buffers, 2.1 GB for a 160x160x128 CT, must not outlive the run.
+    assert mx.get_cache_memory() == 0
     for role, actual in first.items():
         np.testing.assert_array_equal(actual, again[role])
     for record in (details, explicit_details):

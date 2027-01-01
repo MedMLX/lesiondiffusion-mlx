@@ -1,11 +1,16 @@
 # Release notes
 
+## Unreleased
+
+- **Cohorts across CTs.** Each case can supply a different CT and lesion mask. Consecutive matching cases reuse CT preparation.
+- **Quality flags.** `details` records whether the box fits inside the organ and whether the LMNet mask passed its size check.
+
 ## 0.5.1
 
 Reuses CT preparation across matching MedMLX cohort cases and adds Python 3.14 support.
 
 ### Highlights
-- **Cohorts.** Each case can supply a different CT and lesion mask. Consecutive matching cases reuse CT preparation.
+- **Cohorts.** Cases that share a CT, masks and settings reuse CT preparation.
 - **Python 3.14 support.** Installs on Python 3.13 and 3.14.
 
 ### Fixes

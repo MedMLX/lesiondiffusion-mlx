@@ -119,8 +119,9 @@ with load_model() as model:
 
 The model reuses geometry, the encoded CT and any reconstruction for consecutive
 draws with the same CT, masks, weights, organ, execution modes and output region.
-Changing any of these starts a fresh preparation. Each draw reloads LINet, its
-text encoder when used, and the decoder.
+Each draw reloads LINet, its text encoder when used, and the decoder. To change any
+of those inputs, 0.5.1 needs a new model and raises `InvalidInputError` otherwise;
+the unreleased development version starts a fresh preparation instead.
 
 To choose among lesion shapes before inpainting, `draw_lesion_masks` samples one
 mask per seed in a fixed box and writes nothing. It takes the arguments of `run`
@@ -162,12 +163,14 @@ lesion mask, source mode ignores all phenotype text and placement.
 LMNet chooses its cavity phrase from the organ and whether the label contains
 `stone` (case insensitive). It uses the same size check for all other labels.
 After two attempts, LMNet keeps a nonempty mask even if it misses the size
-threshold (more than 50 voxels for stones or 400 otherwise). Check
-`details["stages"]["lmnet"]["qc_passed"]` before using the mask.
+threshold (more than 50 voxels for stones or 400 otherwise). In the unreleased
+development version, check `details["stages"]["lmnet"]["qc_passed"]` before using
+the mask.
 
 For `inside_parenchyma`, automatic placement falls back to an organ voxel
-if no center fits the full box. Check `details["generation_spec"]["placement_fits"]`
-to see whether the box lies entirely inside the organ.
+if no center fits the full box. In the unreleased development version,
+`details["generation_spec"]["placement_fits"]` says whether the box lies entirely
+inside the organ.
 
 ### Limits
 
