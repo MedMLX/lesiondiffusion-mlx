@@ -228,6 +228,12 @@ def test_ddim_reference(name: str, mx: MlxRuntime) -> None:
         mask=mask,
     )
     assert_numerical(result, fixture["output"])
+    if mask is not None:
+        unmasked = 1.0 - np.asarray(fixture["mask"], dtype=np.float32)
+        np.testing.assert_array_equal(
+            np.asarray(result, dtype=np.float32) * unmasked,
+            np.asarray(fixture["image"], dtype=np.float32) * unmasked,
+        )
 
 
 def test_pipeline_reference(mx: MlxRuntime) -> None:

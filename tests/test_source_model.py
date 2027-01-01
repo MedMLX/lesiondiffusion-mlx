@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import importlib
-import math
 import os
 import warnings
 from collections.abc import Callable
@@ -60,7 +59,6 @@ class TorchModule(Protocol):
 
     tensor = staticmethod(torch_types.tensor)
     any = staticmethod(torch_types.any)
-    cat = staticmethod(torch_types.cat)
     sqrt = staticmethod(torch_types.sqrt)
 
 
@@ -343,64 +341,6 @@ def test_half_quantization_matches_pinned_source(oracle: tuple[TorchModule, MlxR
     actual = native.quantize(mx.array(z), chunk_size=37)
     mx.eval(actual)
     np.testing.assert_array_equal(cast(NumericArray, np.array(actual)), expected)
-
-
-def test_ddim_matches_source_equations_and_preserves_unmasked_latent(
-    oracle: tuple[TorchModule, MlxRuntime],
-) -> None:
-    """Match DDIM source equations and preserve the unmasked latent."""
-    torch, mx = oracle
-    rng = np.random.default_rng(71)
-    betas = np.linspace(math.sqrt(0.0015), math.sqrt(0.0195), 1000, dtype=np.float64) ** 2
-    alphas = np.cumprod(1 - betas).astype(np.float32)
-    x0 = rng.normal(size=(1, 4, 4, 4, 4)).astype(np.float32)
-    initial = rng.normal(size=x0.shape).astype(np.float32)
-    mask = np.zeros((1, 1, 4, 4, 4), dtype=np.float32)
-    mask[:, :, 1:3, 1:3, 1:3] = 1
-    noise = tuple(rng.normal(size=x0.shape).astype(np.float32) for _ in range(10))
-    sampler = DdimSampler(mx.array(alphas), mx, 10)
-
-    def denoiser(x: Array, t: Array, context: Array | None) -> Array:
-        """Return deterministic noise for the DDIM reference case."""
-        del context
-        return x * 0.13 + t[:, None, None, None, None] * 0.0001
-
-    actual = sampler(
-        denoiser,
-        None,
-        mx.array(x0),
-        initial_noise=mx.array(initial),
-        step_noise=tuple(mx.array(n) for n in noise),
-        mask=mx.array(mask),
-    )
-    x, reference, mask_tensor = (
-        from_numpy(initial),
-        from_numpy(x0),
-        from_numpy(mask),
-    )
-    for iteration, index in enumerate(reversed(range(10))):
-        step = lesion_diffusion_timesteps(10)[index]
-        a = torch.tensor(alphas[step])
-        previous = torch.tensor(
-            alphas[lesion_diffusion_timesteps(10)[index - 1]] if index else alphas[0]
-        )
-        sigma = torch.sqrt((1 - previous) / (1 - a) * (1 - a / previous))
-        x = x * mask_tensor + (1 - mask_tensor) * reference
-        eps = (torch.cat((x, mask_tensor), dim=1) * 0.13 + step * 0.0001)[:, :4]
-        predicted = (x - torch.sqrt(1 - a) * eps) / torch.sqrt(a)
-        x = (
-            torch.sqrt(previous) * predicted
-            + torch.sqrt(1 - previous - sigma**2) * eps
-            + sigma * from_numpy(noise[iteration])
-        )
-    x = x * mask_tensor + (1 - mask_tensor) * reference
-    mx.eval(actual)
-    np.testing.assert_allclose(
-        cast(NumericArray, np.array(actual)), x.numpy(), atol=1e-5, rtol=1e-5
-    )
-    np.testing.assert_array_equal(
-        cast(NumericArray, np.array(actual)) * (1 - mask), x0 * (1 - mask)
-    )
 
 
 def test_ddim_fp16_schedule_matches_pinned_source_parameters(
